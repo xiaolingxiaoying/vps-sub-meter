@@ -193,16 +193,30 @@ pub fn compile_all_for_target(
     config: &Config,
     secrets: &Secrets,
 ) -> Result<CompiledDeployment, CompileError> {
+    let preferred = config
+        .argo
+        .enabled
+        .then(|| client::load_argo_preferred_entries(source_root, config));
+    compile_deployment(source_root, target_root, config, secrets, preferred)
+}
+
+pub(crate) fn compile_deployment(
+    source_root: &Path,
+    target_root: &Path,
+    config: &Config,
+    secrets: &Secrets,
+    preferred: Option<Vec<client::ArgoPreferredEntry>>,
+) -> Result<CompiledDeployment, CompileError> {
     config.validate()?;
     let certs = cert_paths_for_target(target_root, config);
     let xray_server = server::compile_xray_server(config, secrets, &certs)?;
     let singbox_server = server::compile_singbox_server(config, secrets, &certs)?;
     let clients = client::compile_direct_clients(source_root, config, secrets)?;
-    let argo_clients = if config.argo.enabled {
-        Some(client::compile_argo_clients(source_root, config, secrets)?)
-    } else {
-        None
-    };
+    let argo_clients = preferred
+        .map(|entries| {
+            client::compile_argo_clients_with_entries(source_root, config, secrets, entries)
+        })
+        .transpose()?;
     Ok(CompiledDeployment {
         xray_server,
         singbox_server,

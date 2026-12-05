@@ -1922,27 +1922,21 @@ argo_ips_preview() {
   fi
 }
 
-argo_ips_validate_and_write() {
-  local raw_input=$1 ips_file_raw=$2 ips_file_path
-  ips_file_path=$( [[ $root == / ]] && printf '%s' "$ips_file_raw" || printf '%s/%s' "$prefix" "${ips_file_raw#/}" )
+argo_ips_candidate() {
+  local raw_input=$1
   if [[ -f $script_dir/argo.sh ]]; then
     if [[ $raw_input == '清空' ]]; then
-      VSM_ROOT="$root" bash "$script_dir/argo.sh" ips-clear
+      VSM_ROOT="$root" bash "$script_dir/argo.sh" ips-clear --stdout
     else
-      VSM_ROOT="$root" bash "$script_dir/argo.sh" ips-set <<<"$raw_input"
+      VSM_ROOT="$root" bash "$script_dir/argo.sh" ips-set --stdout <<<"$raw_input"
     fi
     return $?
   fi
-  # 极简回退（仅当脚本目录下不存在 argo.sh 时使用）
-  local dir tmp tok ip_part cc_part
-  dir=$(dirname "$ips_file_path")
-  mkdir -p "$dir"
+  # 保留单独运行菜单时的回退输入格式。
+  local tok ip_part cc_part
   if [[ $raw_input == '清空' ]]; then
-    tmp=$(mktemp "${dir}/.vsm-argo-ips.XXXXXX")
-    printf '# Argo 优选 IP 列表\n' >"$tmp"
-    chmod 0644 "$tmp"
-    mv -fT "$tmp" "$ips_file_path"
-    return 0
+    printf '# Argo 优选 IP 列表\n'
+    return
   fi
   local norm=${raw_input//,/ }
   norm=${norm//，/ }
@@ -1968,16 +1962,14 @@ argo_ips_validate_and_write() {
     fi
   done
   [[ ${#entries[@]} -gt 0 ]] || { printf '请输入至少一个 Argo 优选 IP\n' >&2; return 2; }
-  tmp=$(mktemp "${dir}/.vsm-argo-ips.XXXXXX")
-  printf '# Argo 优选 IP 列表\n' >"$tmp"
-  printf '%s\n' "${entries[@]}" >>"$tmp"
-  chmod 0644 "$tmp"
-  mv -fT "$tmp" "$ips_file_path"
+  printf '# Argo 优选 IP 列表\n'
+  printf '%s\n' "${entries[@]}"
 }
 
 manage_argo() {
   require_initialized || return 1
   local current enabled td_cur sd_cur default_sd token reuse_token has_saved_token td sd updated rc confirm_label ips_file_raw ip_action preview
+  local snapshot base_rev ips_contents
   local token_file=$prefix/etc/cloudflared/vps-sub-meter-argo.token
   while true; do
     token=''
@@ -1986,7 +1978,9 @@ manage_argo() {
     rc=0
     confirm_label='确认更新 Argo 优选 IP'
     menu_heading '管理 Argo 隧道'
-    current=$(vsm config show) || { pause_if_interactive '按回车返回主菜单'; return 1; }
+    snapshot=$(vsm config show --with-revision) || { pause_if_interactive '按回车返回主菜单'; return 1; }
+    current=$(jq -c '.config' <<<"$snapshot") || return 1
+    base_rev=$(jq -r '.base_revision' <<<"$snapshot") || return 1
     enabled=$(jq -r '.argo.enabled' <<<"$current") || return 1
     td_cur=$(jq -r '.argo.tunnel_domain' <<<"$current") || return 1
     sd_cur=$(jq -r '.argo.sub_domain' <<<"$current") || return 1
@@ -2064,32 +2058,14 @@ manage_argo() {
           continue
         fi
         if [[ -n $ip_action ]]; then
-          local ips_file_path_chk old_ips_bak='' had_old_ips=0
-          ips_file_path_chk=$( [[ $root == / ]] && printf '%s' "$ips_file_raw" || printf '%s/%s' "$prefix" "${ips_file_raw#/}" )
-          if [[ -f $ips_file_path_chk ]]; then
-            had_old_ips=1
-            old_ips_bak=$(mktemp)
-            cp -p "$ips_file_path_chk" "$old_ips_bak"
-          fi
-          if ! argo_ips_validate_and_write "$ip_action" "$ips_file_raw"; then
-            [[ -n $old_ips_bak ]] && rm -f "$old_ips_bak"
-            pause_if_interactive
-            continue
-          fi
-          updated=$(jq -c 'del(.argo.preferred_ips)' <<<"$updated") || { [[ -n $old_ips_bak ]] && rm -f "$old_ips_bak"; return 1; }
-          if ! confirm "$confirm_label" 1; then
-            if ((had_old_ips)); then
-              mv -f "$old_ips_bak" "$ips_file_path_chk"
-            else
-              rm -f "$ips_file_path_chk"
-            fi
-            continue
-          fi
-          [[ -n $old_ips_bak ]] && rm -f "$old_ips_bak"
+          ips_contents=$(argo_ips_candidate "$ip_action") || { pause_if_interactive; continue; }
+          updated=$(jq -c 'del(.argo.preferred_ips)' <<<"$updated") || return 1
+          confirm "$confirm_label" 1 || continue
+          vsm config apply --if-revision "$base_rev" --argo-ips-from <(printf '%s\n' "$ips_contents") <<<"$updated" || rc=$?
         else
           confirm "$confirm_label" 1 || continue
+          vsm config apply --if-revision "$base_rev" <<<"$updated" || rc=$?
         fi
-        vsm config apply <<<"$updated" || rc=$?
         if ((rc == 0)) && [[ $root == / && -f $script_dir/argo.sh ]]; then
           if [[ -n $token ]]; then
             bash "$script_dir/argo.sh" setup --token-stdin <<<"$token" || rc=$?
@@ -2102,7 +2078,7 @@ manage_argo() {
       2)
         confirm '确认停用 Argo 隧道并重新应用配置' 2 || continue
         updated=$(jq -c '.argo.enabled = false' <<<"$current") || return 1
-        vsm config apply <<<"$updated" || rc=$?
+        vsm config apply --if-revision "$base_rev" <<<"$updated" || rc=$?
         if ((rc == 0)) && [[ $root == / && -f $script_dir/argo.sh ]]; then
           bash "$script_dir/argo.sh" disable || true
         fi

@@ -342,10 +342,14 @@ pub fn hash_token(token: &str) -> String {
 
 pub fn config_revision(root: &Path) -> io::Result<String> {
     match read_no_follow(&root.join(crate::config::CONFIG_REL)) {
-        Ok(bytes) => Ok(format!("{:x}", Sha256::digest(bytes))),
+        Ok(bytes) => Ok(config_hash(&bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error),
     }
+}
+
+pub(crate) fn config_hash(contents: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(contents))
 }
 
 pub fn constant_time_hash_match(hashes: &[String], candidate_token: &str) -> bool {

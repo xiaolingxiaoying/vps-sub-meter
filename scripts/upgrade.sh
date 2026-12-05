@@ -94,7 +94,7 @@ detect_local_generation() {
   fi
 }
 
-create_verified_backup() {
+create_verified_backup() (
   local root=${1:-/}
   local out_path=${2:?missing backup path}
   local prefix=${root%/}
@@ -114,15 +114,18 @@ create_verified_backup() {
   done
   [[ ${#rel_paths[@]} -gt 0 ]] || return 0
 
-  mkdir -p "$(dirname "$out_path")"
+  mkdir -p "$(dirname "$out_path")" || return
   local meta_dir tmp_tar cur_ver="none"
-  meta_dir=$(mktemp -d)
-  tmp_tar=$(mktemp "$(dirname "$out_path")/.pre-vsm-upgrade.XXXXXX.tar.gz.tmp")
+  meta_dir=$(mktemp -d) || return
+  if ! tmp_tar=$(mktemp "$(dirname "$out_path")/.pre-vsm-upgrade.XXXXXX.tar.gz.tmp"); then
+    rmdir -- "$meta_dir"
+    return 1
+  fi
   cleanup_backup_tmp() {
     rm -f -- "$tmp_tar"
     rm -rf -- "$meta_dir"
   }
-  trap cleanup_backup_tmp RETURN
+  trap cleanup_backup_tmp EXIT
 
   if [[ -x "${prefix}/usr/local/bin/vps-sub-meter" ]]; then
     cur_ver=$("${prefix}/usr/local/bin/vps-sub-meter" --version 2>/dev/null | awk '{print $NF; exit}' || echo "unknown")
@@ -143,20 +146,180 @@ create_verified_backup() {
           "$(systemctl is-enabled "$u" 2>/dev/null || echo disabled)"
       done
     fi
-  } >"${meta_dir}/upgrade-snapshot-meta.txt"
+  } >"${meta_dir}/upgrade-snapshot-meta.txt" || return
 
   (
     umask 077
     tar -czf "$tmp_tar" -C "$root" "${rel_paths[@]}" -C "$meta_dir" upgrade-snapshot-meta.txt
-  )
+  ) || return
   local list_out
-  list_out=$(tar -tzf "$tmp_tar")
-  grep -qx 'upgrade-snapshot-meta.txt' <<<"$list_out"
+  list_out=$(tar -tzf "$tmp_tar") || return
+  grep -Fxq 'upgrade-snapshot-meta.txt' <<<"$list_out" || return
   for rel in "${rel_paths[@]}"; do
-    grep -qE "^(\./)?${rel}(/|\$)" <<<"$list_out"
+    grep -Fxq -e "$rel" -e "$rel/" <<<"$list_out" || return
   done
-  chmod 0600 "$tmp_tar"
+  chmod 0600 "$tmp_tar" || return
   mv -f "$tmp_tar" "$out_path"
+)
+
+# Files and units this upgrade owns or migrates. Keep this list scoped so that
+# restoring a failed upgrade cannot replace another application's state.
+capture_upgrade_rollback() {
+  local root=$1 snapshot=$2 generation=$3 prefix=${1%/}
+  local unit active enabled rel file family table
+  local -a paths=(
+    etc/vps-sub-meter usr/local/lib/vps-sub-meter
+    usr/local/bin/{vps-sub-meter,vsm,ly,.vps-sub-meter.new,.vsm.new}
+    var/lib/vps-sub-meter/{host-state,serve-auth,current,cert-renew-status,migration-state,traffic-state}.json
+    var/lib/vps-sub-meter/runtime/traffic-state.json
+    var/lib/vps-sub-meter/{certificates,generations,.migration-stage}
+    etc/letsencrypt/renewal-hooks/deploy/vps-sub-meter-deploy-hook
+    etc/cloudflared/vps-sub-meter-argo.{token,yml}
+  )
+  local -a managed=(
+    vps-sub-meter.service vps-sub-meter-xray.service vps-sub-meter-singbox.service
+    vps-sub-meter-cert-renew.service vps-sub-meter-cert-renew.timer vps-sub-meter-argo.service
+  )
+  local -a legacy=() present=()
+  if [[ $generation == sbctl ]]; then
+    legacy=(
+      xray.service sing-box-pqc.service hy2-porthop.service xray-sub.service
+      sbctl-http.socket sbctl.service sing-box.service sbctl-xray.service
+      sbctl-recover.service sbctl-accounting-reset.{timer,service}
+      sbctl-credential-rotate.{timer,service} cloudflared-sbctl.service
+    )
+    mapfile -t -O "${#legacy[@]}" legacy < <(
+      systemctl list-unit-files 'sbctl*' '*argo-sub*' --no-legend 2>/dev/null | awk '{print $1}' || true
+    )
+    paths+=(usr/local/bin/sbctl
+      etc/letsencrypt/renewal-hooks/deploy/{sbctl-certificate-deploy-hook,xray-sub-reload})
+    for file in "$prefix"/etc/letsencrypt/renewal/*.conf; do
+      if [[ -f $file ]] && grep -Fq /var/lib/sbctl/acme-webroot "$file"; then
+        paths+=("${file#"$prefix"/}")
+      fi
+    done
+  elif [[ $generation == sub-srv-v1 ]]; then
+    legacy=(
+      sub-server.service caddy.service refresh-sub-copy.{timer,service}
+      reset-tx-baseline.{timer,service} sync-caddy-cert-to-singbox.{timer,service}
+      sb.service sing-box.service
+    )
+  fi
+
+  mkdir -m 0700 -- "$snapshot" || return
+  for unit in "${managed[@]}"; do paths+=("etc/systemd/system/$unit"); done
+  local -A seen=()
+  for unit in "${managed[@]}" "${legacy[@]}"; do
+    [[ $unit =~ ^[[:alnum:]_.@-]+$ && -z ${seen[$unit]+x} ]] || continue
+    seen[$unit]=1
+    active=$(systemctl is-active "$unit" 2>/dev/null) || active=inactive
+    enabled=$(systemctl is-enabled "$unit" 2>/dev/null) || enabled=disabled
+    printf '%s\t%s\t%s\n' "$unit" "$active" "$enabled" >>"$snapshot/units" || return
+  done
+  for rel in "${paths[@]}"; do
+    if [[ -e "$prefix/$rel" || -L "$prefix/$rel" ]]; then present+=("$rel"); fi
+  done
+  printf '%s\0' "${paths[@]}" >"$snapshot/paths" || return
+  tar -czf "$snapshot/files.tar.gz" -C "$root" \
+    --null --files-from=<(for rel in "${present[@]}"; do printf '%s\0' "$rel"; done) || return
+  tar -tzf "$snapshot/files.tar.gz" >/dev/null || return
+
+  if [[ -f "$prefix/var/lib/vps-sub-meter/host-state.json" ]]; then
+    jq -r '.ufw_rules[]?' "$prefix/var/lib/vps-sub-meter/host-state.json" >"$snapshot/ufw" || return
+  else
+    : >"$snapshot/ufw" || return
+  fi
+  if nft list tables >"$snapshot/nft-tables" 2>/dev/null; then
+    {
+      printf '%s\n' 'inet vps_sub_meter_hy2'
+      if [[ $generation == sbctl ]]; then
+        printf '%s\n' 'inet sbctl_hy2' 'ip hy2_porthop'
+      fi
+    } >"$snapshot/nft-owned" || return
+    while read -r family table; do
+      if grep -Fxq "table $family $table" "$snapshot/nft-tables"; then
+        nft list table "$family" "$table" >"$snapshot/$table.nft" || return
+      fi
+    done <"$snapshot/nft-owned"
+  fi
+}
+
+restore_upgrade_rollback() {
+  local root=$1 snapshot=$2 touched=$3 published=$4 prefix=${1%/}
+  local unit active enabled current rel family table failed=0 files_ok=1
+  local -a ufw_rules
+  # Verify the archive before replacing anything so it remains usable after a failed restore.
+  tar -tzf "$snapshot/files.tar.gz" >/dev/null || return
+
+  if ((touched)); then
+    while IFS=$'\t' read -r unit active enabled; do
+      if [[ $unit == vps-sub-meter* ]] && systemctl is-active --quiet "$unit"; then
+        systemctl stop "$unit" || failed=1
+      fi
+      current=$(systemctl is-enabled "$unit" 2>/dev/null) || current=disabled
+      if [[ $current != "$enabled" ]]; then
+        case $current in
+          enabled) systemctl disable "$unit" || failed=1 ;;
+          enabled-runtime) systemctl disable --runtime "$unit" || failed=1 ;;
+        esac
+      fi
+    done <"$snapshot/units"
+  fi
+  if ((published)); then
+    mapfile -t ufw_rules <"$snapshot/ufw"
+    VSM_ROOT="$root" bash "$prefix/usr/local/lib/vps-sub-meter/net.sh" sync-ufw "${ufw_rules[@]}" || failed=1
+  fi
+
+  while IFS= read -r -d '' rel; do
+    rm -rf --one-file-system -- "$prefix/$rel" || { failed=1; files_ok=0; }
+  done <"$snapshot/paths"
+  tar -xzf "$snapshot/files.tar.gz" -C "$root" --same-permissions || { failed=1; files_ok=0; }
+
+  if ((touched && files_ok)); then
+    systemctl daemon-reload || failed=1
+    while IFS=$'\t' read -r unit active enabled; do
+      current=$(systemctl is-enabled "$unit" 2>/dev/null) || current=disabled
+      if [[ $current != "$enabled" ]]; then
+        case $enabled in
+          enabled) systemctl enable "$unit" || failed=1 ;;
+          enabled-runtime) systemctl enable --runtime "$unit" || failed=1 ;;
+        esac
+      fi
+      if [[ $active == active ]] && ! systemctl is-active --quiet "$unit"; then
+        systemctl start "$unit" || failed=1
+      fi
+    done <"$snapshot/units"
+    if [[ -f "$snapshot/nft-owned" ]]; then
+      local nft_commands saved
+      while read -r family table; do
+        nft_commands=''
+        saved="$snapshot/$table.nft"
+        if nft list table "$family" "$table" >"$snapshot/nft-current" 2>/dev/null; then
+          if [[ -f "$saved" ]] && cmp -s "$snapshot/nft-current" "$saved"; then continue; fi
+          nft_commands="delete table $family $table"$'\n'
+        fi
+        if [[ -f "$saved" ]]; then nft_commands+="$(cat "$saved")"$'\n'; fi
+        if [[ -n $nft_commands ]]; then nft -f - <<<"$nft_commands" || failed=1; fi
+      done <"$snapshot/nft-owned"
+    fi
+  fi
+  return "$failed"
+}
+
+finish_upgrade() {
+  local status=$1 root=$2
+  trap - EXIT
+  # Leave the recovery archive on disk if restoring the previous version fails.
+  if ((status && UPGRADE_ROLLBACK)); then
+    echo "升级失败，正在恢复升级前的项目文件与服务..." >&2
+    if ! restore_upgrade_rollback "$root" "$WORK_DIR/rollback" "$UPGRADE_TOUCHED_SERVICES" "$UPGRADE_PUBLISHED"; then
+      echo "升级回滚未完成，恢复快照保留于 $WORK_DIR/rollback，升级前备份位于 $BACKUP。" >&2
+      exit "$status"
+    fi
+    echo "已恢复升级前的项目文件与服务。" >&2
+  fi
+  rm -rf -- "$WORK_DIR"
+  exit "$status"
 }
 
 caddy_is_shared() {
@@ -522,12 +685,24 @@ if [[ "$EXISTING_GEN" == "none" ]]; then
   exit 3
 fi
 
+# Serialize upgrades while allowing the Rust apply phase to take its own operation lock.
+exec {upgrade_lock_fd}>/run/lock/vps-sub-meter-upgrade.lock
+if ! flock -n "$upgrade_lock_fd"; then
+  echo "另一项升级正在运行。" >&2
+  exit 2
+fi
+
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
   ca-certificates curl jq openssl socat tar unzip nftables >/dev/null
 
 WORK_DIR=$(mktemp -d)
-trap 'rm -rf -- "$WORK_DIR"' EXIT
+UPGRADE_ROLLBACK=0
+UPGRADE_TOUCHED_SERVICES=0
+UPGRADE_PUBLISHED=0
+trap 'finish_upgrade "$?" /' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 STAGE_DIR=""
 if [[ -n "$LOCAL_DIR" ]]; then
@@ -592,13 +767,18 @@ else
   STAGE_DIR="$WORK_DIR"
 fi
 
-# 1. Verified private pre-upgrade backup before mutating any system file
+# 1. Verify the backup and rollback snapshot before mutating project state
 BACKUP="/root/pre-vsm-upgrade-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
 if ! create_verified_backup "/" "$BACKUP"; then
   echo "升级前备份创建或校验失败，已中止升级（现网配置与服务未受影响）。" >&2
   exit 2
 fi
 [[ -f "$BACKUP" ]] && echo "已校验并创建升级前配置与账本备份: $BACKUP"
+if ! capture_upgrade_rollback / "$WORK_DIR/rollback" "$EXISTING_GEN"; then
+  echo "无法创建升级回滚快照，已中止升级。" >&2
+  exit 2
+fi
+UPGRADE_ROLLBACK=1
 
 # 2. Install binaries, modular scripts & templates (preserving existing v2 user config/templates unless forced)
 INSTALL_FLAGS=(--local-dir "$STAGE_DIR")
@@ -665,30 +845,9 @@ import_legacy_sbctl_cert() {
   chmod 0640 "${dst}/fullchain.pem" "${dst}/privkey.pem"
 }
 
-RETIRED_UNITS=()
-record_and_retire_unit() {
-  local unit=$1
-  local was_active was_enabled
-  was_active=$(systemctl is-active "$unit" 2>/dev/null || echo inactive)
-  was_enabled=$(systemctl is-enabled "$unit" 2>/dev/null || echo disabled)
-  if [[ "$was_active" == "active" || "$was_enabled" == "enabled" ]]; then
-    RETIRED_UNITS+=("${unit}:${was_active}:${was_enabled}")
-  fi
-  systemctl disable --now "$unit" 2>/dev/null || true
-}
-
-restore_retired_units() {
-  local entry unit was_active was_enabled
-  for entry in "${RETIRED_UNITS[@]:-}"; do
-    [[ -n "$entry" ]] || continue
-    IFS=':' read -r unit was_active was_enabled <<<"$entry"
-    if [[ "$was_enabled" == "enabled" ]]; then
-      systemctl enable "$unit" 2>/dev/null || true
-    fi
-    if [[ "$was_active" == "active" ]]; then
-      systemctl start "$unit" 2>/dev/null || true
-    fi
-  done
+UPGRADE_TOUCHED_SERVICES=1
+retire_unit() {
+  systemctl disable --now "$1" 2>/dev/null || true
 }
 
 if [[ "$EXISTING_GEN" == "sbctl" ]]; then
@@ -699,15 +858,6 @@ if [[ "$EXISTING_GEN" == "sbctl" ]]; then
   elif [[ -d /var/lib/sbctl/certificates/www.bing.com ]]; then
     import_legacy_sbctl_cert "www.bing.com" || true
   fi
-  for u in xray.service sing-box-pqc.service hy2-porthop.service xray-sub.service \
-           sbctl-http.socket sbctl.service sing-box.service sbctl-xray.service \
-           sbctl-recover.service cloudflared-sbctl.service; do
-    was_active=$(systemctl is-active "$u" 2>/dev/null || echo inactive)
-    was_enabled=$(systemctl is-enabled "$u" 2>/dev/null || echo disabled)
-    if [[ "$was_active" == "active" || "$was_enabled" == "enabled" ]]; then
-      RETIRED_UNITS+=("${u}:${was_active}:${was_enabled}")
-    fi
-  done
   bash /usr/local/lib/vps-sub-meter/migrate-sbctl.sh
 elif [[ "$EXISTING_GEN" == "sub-srv-v1" ]]; then
   # Copy Caddy certificate if present before stopping Caddy
@@ -727,12 +877,12 @@ elif [[ "$EXISTING_GEN" == "sub-srv-v1" ]]; then
            reset-tx-baseline.timer reset-tx-baseline.service \
            sync-caddy-cert-to-singbox.timer sync-caddy-cert-to-singbox.service \
            sb.service sing-box.service; do
-    record_and_retire_unit "$u"
+    retire_unit "$u"
   done
   if caddy_is_shared /etc/caddy/Caddyfile "$DOMAIN_VAL"; then
     echo "注意: 检测到 /etc/caddy/Caddyfile 服务其他站点，已保留 caddy.service 运行（若端口冲突请调整配置或启用外部证书模式）。" >&2
   else
-    record_and_retire_unit "caddy.service"
+    retire_unit "caddy.service"
   fi
 fi
 
@@ -762,17 +912,15 @@ chown -R root:vsm-cert /var/lib/vps-sub-meter/certificates
 find /var/lib/vps-sub-meter/certificates -type d -exec chmod 0750 {} +
 find /var/lib/vps-sub-meter/certificates -type f -exec chmod 0640 {} +
 
-# 6. Apply & verify dual-core configs transactionally (restore retired legacy services on failure)
-if ! /usr/local/bin/vsm apply; then
-  echo "vsm apply 失败，正在恢复升级前停用的旧服务状态..." >&2
-  restore_retired_units
-  exit 2
-fi
+# 6. Apply and verify the new version. The EXIT trap restores the pre-upgrade state on failure.
+/usr/local/bin/vsm apply
+UPGRADE_PUBLISHED=1
 if [[ "$EXISTING_GEN" == sbctl && -s /etc/cloudflared/sbctl-argo.token ]] \
    && /usr/local/bin/vsm config show | jq -e '.argo.enabled' >/dev/null; then
   bash /usr/local/lib/vps-sub-meter/argo.sh setup --token-stdin <<<"$(cat /etc/cloudflared/sbctl-argo.token)"
 fi
 /usr/local/bin/vsm status
+UPGRADE_ROLLBACK=0
 if [[ "$EXISTING_GEN" == sub-srv-v1 ]]; then
   echo "已为旧版订阅生成新令牌，请重新导入订阅。"
 fi

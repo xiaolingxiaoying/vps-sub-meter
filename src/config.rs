@@ -272,19 +272,32 @@ impl Config {
     }
 
     pub fn load(root: &Path) -> Result<Self, ConfigError> {
+        Self::parse_main(root, &Self::read_main(root)?)
+    }
+
+    pub fn load_with_revision(root: &Path) -> Result<(Self, String), ConfigError> {
+        let text = Self::read_main(root)?;
+        let config = Self::parse_main(root, &text)?;
+        Ok((config, store::config_hash(text.as_bytes())))
+    }
+
+    fn read_main(root: &Path) -> Result<String, ConfigError> {
         let path = Self::path(root);
-        let text = match store::read_to_string_no_follow(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(ConfigError::Missing(path));
+        match store::read_to_string_no_follow(&path) {
+            Ok(text) => Ok(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(ConfigError::Missing(path))
             }
-            Err(e) => return Err(e.into()),
-        };
-        let cfg: Self = match toml::from_str(&text) {
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn parse_main(root: &Path, text: &str) -> Result<Self, ConfigError> {
+        let cfg: Self = match toml::from_str(text) {
             Ok(cfg) => cfg,
             Err(main_error) => {
                 let overrides: toml::Table =
-                    toml::from_str(&text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+                    toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
                 let path = root.join(DEFAULT_CONFIG_REL);
                 let mut defaults = read_defaults(&path)
                     .map_err(|e| ConfigError::Parse(format!("{main_error}\n{e}")))?;

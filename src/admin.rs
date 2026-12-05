@@ -63,6 +63,8 @@ pub enum ConfigCmd {
     Show {
         #[arg(long)]
         defaults: bool,
+        #[arg(long, conflicts_with = "defaults")]
+        with_revision: bool,
     },
     /// 输出现有直连节点（JSON）
     Nodes {
@@ -80,6 +82,8 @@ pub enum ConfigCmd {
     Apply {
         #[arg(long)]
         if_revision: Option<String>,
+        #[arg(long, requires = "if_revision", value_name = "FILE")]
+        argo_ips_from: Option<std::path::PathBuf>,
     },
     /// 校验并更新当前域名的外部证书
     RefreshExternal {
@@ -216,7 +220,15 @@ enum QrFormat {
 
 pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
     match command {
-        ConfigCmd::Show { defaults } => {
+        ConfigCmd::Show {
+            defaults,
+            with_revision,
+        } => {
+            if with_revision {
+                let (config, base_revision) =
+                    Config::load_with_revision(root).map_err(|e| e.to_string())?;
+                return print_json(&json!({ "config": config, "base_revision": base_revision }));
+            }
             let config = if defaults {
                 Config::load_defaults(root)
             } else {
@@ -342,11 +354,23 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
             }
             config.save(root).map_err(|e| e.to_string())
         }
-        ConfigCmd::Apply { if_revision } => {
+        ConfigCmd::Apply {
+            if_revision,
+            argo_ips_from,
+        } => {
             let config = read_candidate_config()?;
-            let report = apply::apply_candidate_at_revision(root, config, if_revision.as_deref())
-                .map_err(|e| e.to_string())?;
+            let report = if let Some(path) = argo_ips_from {
+                let revision = if_revision
+                    .as_deref()
+                    .ok_or("--argo-ips-from 需要 --if-revision")?;
+                let contents = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+                apply::apply_candidate_with_argo_ips(root, config, revision, &contents)
+            } else {
+                apply::apply_candidate_at_revision(root, config, if_revision.as_deref())
+            }
+            .map_err(|e| e.to_string())?;
             println!("已应用并发布批次 {}", report.generation_id);
+            print_apply_warnings(&report);
             Ok(())
         }
         ConfigCmd::RefreshExternal { domain, cert, key } => {
@@ -354,8 +378,18 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
             let report = apply::refresh_external_certificate(root, &domain, sources)
                 .map_err(|e| e.to_string())?;
             println!("已更新外部证书并发布批次 {}", report.generation_id);
+            print_apply_warnings(&report);
             Ok(())
         }
+    }
+}
+
+pub fn print_apply_warnings(report: &apply::ApplyReport) {
+    if let Some(warning) = &report.firewall_warning {
+        eprintln!("警告: {warning}");
+    }
+    if let Some(warning) = &report.argo_warning {
+        eprintln!("警告: {warning}");
     }
 }
 

@@ -275,7 +275,6 @@ impl HostOps for LiveHostOps {
                 .is_ok_and(|status| status.success())
         {
             let warning = "Argo 回源规则更新失败，请检查隧道配置与 Cloudflared 服务".to_owned();
-            eprintln!("{warning}");
             return Some(warning);
         }
         None
@@ -440,6 +439,18 @@ fn file_sha256_opt(path: &Path) -> Option<String> {
 /// resolved Argo preferred IP list when Argo is enabled, external custom client
 /// templates, and the IP-mode leaf TLS certificate when present).
 pub fn deployment_fingerprint(root: &Path, config: &Config) -> String {
+    let preferred = config
+        .argo
+        .enabled
+        .then(|| render::client::load_argo_preferred_entries(root, config));
+    fingerprint_with_argo_entries(root, config, preferred.as_deref())
+}
+
+fn fingerprint_with_argo_entries(
+    root: &Path,
+    config: &Config,
+    preferred: Option<&[render::client::ArgoPreferredEntry]>,
+) -> String {
     #[derive(serde::Serialize)]
     struct FingerprintInput<'a> {
         profile_name: &'a str,
@@ -451,7 +462,7 @@ pub fn deployment_fingerprint(root: &Path, config: &Config) -> String {
         server: &'a crate::config::ServerConfig,
         nodes: &'a crate::config::NodesConfig,
         argo: &'a crate::config::ArgoConfig,
-        argo_preferred_ips: Option<Vec<render::client::ArgoPreferredEntry>>,
+        argo_preferred_ips: Option<&'a [render::client::ArgoPreferredEntry]>,
         mihomo_template_sha256: Option<String>,
         singbox_template_sha256: Option<String>,
         ip_mode_cert_sha256: Option<String>,
@@ -478,10 +489,7 @@ pub fn deployment_fingerprint(root: &Path, config: &Config) -> String {
         server: &config.server,
         nodes: &config.nodes,
         argo: &config.argo,
-        argo_preferred_ips: config
-            .argo
-            .enabled
-            .then(|| render::client::load_argo_preferred_entries(root, config)),
+        argo_preferred_ips: preferred,
         mihomo_template_sha256: file_sha256_opt(
             &root.join("etc/vps-sub-meter/templates/mihomo.yaml"),
         ),
@@ -554,7 +562,34 @@ pub fn apply_candidate_at_revision(
     revision: Option<&str>,
 ) -> Result<ApplyReport, ApplyError> {
     config.validate()?;
-    apply_with_keys(root, false, Some(config), revision, &LiveHostOps, None)
+    apply_with_keys(
+        root,
+        false,
+        Some((config, None)),
+        revision,
+        &LiveHostOps,
+        None,
+    )
+}
+
+pub fn apply_candidate_with_argo_ips(
+    root: &Path,
+    config: Config,
+    revision: &str,
+    contents: &str,
+) -> Result<ApplyReport, ApplyError> {
+    config.validate()?;
+    if config.argo.preferred_ips.is_some() || config.argo.preferred_ips_file.trim().is_empty() {
+        return Err(ApplyError::System("Argo 优选 IP 更新需要文件模式".into()));
+    }
+    apply_with_keys(
+        root,
+        false,
+        Some((config, Some(contents))),
+        Some(revision),
+        &LiveHostOps,
+        None,
+    )
 }
 
 pub fn apply_with_ops(
@@ -567,7 +602,14 @@ pub fn apply_with_ops(
     if let Some(ref cfg) = candidate {
         cfg.validate()?;
     }
-    apply_with_keys(root, false, candidate, revision, ops, inject_failure)
+    apply_with_keys(
+        root,
+        false,
+        candidate.map(|config| (config, None)),
+        revision,
+        ops,
+        inject_failure,
+    )
 }
 
 struct UnitSnapshot {
@@ -633,7 +675,7 @@ fn render_singbox_unit(root: &Path, config: &Config) -> String {
         .replace("{{SINGBOX_BIN}}", &sb_bin)
 }
 
-fn serve_listener_or_tls_changed(old: Option<&Config>, new: &Config) -> bool {
+pub(crate) fn serve_listener_or_tls_changed(old: Option<&Config>, new: &Config) -> bool {
     let Some(old) = old else {
         return true;
     };
@@ -686,7 +728,7 @@ pub fn refresh_external_certificate(
 fn apply_with_keys(
     root: &Path,
     rotate_keys: bool,
-    candidate: Option<Config>,
+    candidate: Option<(Config, Option<&str>)>,
     revision: Option<&str>,
     ops: &dyn HostOps,
     inject_failure: Option<FailureStage>,
@@ -699,9 +741,9 @@ fn apply_with_keys(
     }
 
     let old_config = Config::load(root).ok();
-    let (config, previous_config) = match candidate {
-        Some(config) => (config, Some(backup(root, CONFIG_REL, 0o640)?)),
-        None => (Config::load(root)?, None),
+    let (config, previous_config, argo_ips) = match candidate {
+        Some((config, argo_ips)) => (config, Some(backup(root, CONFIG_REL, 0o640)?), argo_ips),
+        None => (Config::load(root)?, None, None),
     };
 
     let xray_bin = host_state::resolve_core_binary(root, "xray");
@@ -718,7 +760,12 @@ fn apply_with_keys(
     };
     secrets.ensure_populated(&config, xray_bin.as_deref())?;
 
-    let compiled = render::compile_all(root, &config, &secrets)?;
+    let preferred = config.argo.enabled.then(|| match argo_ips {
+        Some(text) => render::client::parse_argo_preferred_entries(text),
+        None => render::client::load_argo_preferred_entries(root, &config),
+    });
+    let fingerprint = fingerprint_with_argo_entries(root, &config, preferred.as_deref());
+    let compiled = render::compile_deployment(root, root, &config, &secrets, preferred)?;
 
     let live = ops.is_live() && root == Path::new("/");
     let manage_services = live || ops.manage_in_sandbox();
@@ -758,28 +805,6 @@ fn apply_with_keys(
         None
     };
 
-    // Stage immutable client generation directory (current.json is NOT switched yet).
-    let gen_id = random_hex(12)?;
-    let gen_dir = root.join(VAR_DIR).join("generations").join(&gen_id);
-    let files = write_client_bundle(&gen_dir, &compiled.clients)?;
-    let (argo_nodes, argo_files) = match &compiled.argo_clients {
-        Some(argo) => {
-            let af = write_client_bundle(&gen_dir.join("argo"), argo)?;
-            (argo.direct_node_names.clone(), af)
-        }
-        None => (Vec::new(), Vec::new()),
-    };
-
-    let meta = GenerationMeta {
-        id: gen_id.clone(),
-        files,
-        direct_nodes: compiled.clients.direct_node_names.clone(),
-        singbox_nodes: compiled.clients.singbox_node_names.clone(),
-        argo_nodes,
-        argo_files,
-        config_fingerprint: Some(deployment_fingerprint(root, &config)),
-    };
-
     let mut backups = vec![
         backup(root, crate::secrets::SECRETS_REL, 0o600)?,
         backup(root, SERVE_AUTH_REL, 0o640)?,
@@ -795,6 +820,42 @@ fn apply_with_keys(
     if let Some(prev_cfg) = previous_config {
         backups.push(prev_cfg);
     }
+
+    let argo_ips_path = if argo_ips.is_some() {
+        let path = host_state::resolve_under_root(root, config.argo.preferred_ips_file.trim());
+        if backups.iter().any(|file| file.path == path)
+            || path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(ApplyError::System(
+                "Argo 优选 IP 文件路径无效或与部署文件冲突".into(),
+            ));
+        }
+        let mode = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.permissions().mode() & 0o777
+                }
+                #[cfg(not(unix))]
+                0o644
+            }
+            Ok(_) => {
+                return Err(ApplyError::System(
+                    "Argo 优选 IP 路径必须指向普通文件".into(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0o644,
+            Err(error) => return Err(error.into()),
+        };
+        let previous = backup_path(path.clone(), mode)?;
+        backups.push(previous);
+        Some((path, mode))
+    } else {
+        None
+    };
 
     let external_cert_changed = if let Some((_, staged)) = &staged_cert {
         let cert = backup_path(PathBuf::from(&live_certs.fullchain), 0o640)?;
@@ -823,7 +884,32 @@ fn apply_with_keys(
     let old_hy2 = old_config.as_ref().and_then(hy2_rule_spec);
     let new_hy2 = hy2_rule_spec(&config);
 
+    // Stage immutable client generation directory (current.json is NOT switched yet).
+    let gen_id = random_hex(12)?;
+    let gen_dir = root.join(VAR_DIR).join("generations").join(&gen_id);
+    let files = write_client_bundle(&gen_dir, &compiled.clients)?;
+    let (argo_nodes, argo_files) = match &compiled.argo_clients {
+        Some(argo) => {
+            let af = write_client_bundle(&gen_dir.join("argo"), argo)?;
+            (argo.direct_node_names.clone(), af)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+
+    let meta = GenerationMeta {
+        id: gen_id.clone(),
+        files,
+        direct_nodes: compiled.clients.direct_node_names.clone(),
+        singbox_nodes: compiled.clients.singbox_node_names.clone(),
+        argo_nodes,
+        argo_files,
+        config_fingerprint: Some(fingerprint),
+    };
+
     let result = (|| {
+        if let (Some(contents), Some((path, mode))) = (argo_ips, argo_ips_path) {
+            store::write_atomic_preserving_owner(&path, contents.as_bytes(), mode)?;
+        }
         if let Some((_, staged)) = &staged_cert
             && external_cert_changed
         {
@@ -1584,6 +1670,50 @@ mod tests {
             } else {
                 Err(ApplyError::System(format!("{unit} inactive")))
             }
+        }
+    }
+
+    #[test]
+    fn argo_ips_update_rolls_back_with_config_and_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cfg = Config {
+            domain: "sub.example.com".into(),
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        crate::test_secrets::fixture(&cfg).save(root).unwrap();
+        let ops = FakeHostOps::new();
+        let previous = apply_with_ops(root, Some(cfg.clone()), None, &ops, None).unwrap();
+        let path = host_state::resolve_under_root(root, &cfg.argo.preferred_ips_file);
+        fs::write(&path, "104.16.0.1#HK\n").unwrap();
+        let revision = store::config_revision(root).unwrap();
+        let mut candidate = cfg.clone();
+        candidate.profile_name = "Candidate profile".into();
+        let contents = "104.17.0.1#US\n";
+
+        for (expected_revision, failure) in [
+            ("stale revision", None),
+            (
+                revision.as_str(),
+                Some(FailureStage::DuringGenerationPublish),
+            ),
+        ] {
+            let result = apply_with_keys(
+                root,
+                false,
+                Some((candidate.clone(), Some(contents))),
+                Some(expected_revision),
+                &ops,
+                failure,
+            );
+            assert!(result.is_err());
+            assert_eq!(Config::load(root).unwrap(), cfg);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "104.16.0.1#HK\n");
+            assert_eq!(
+                store::current_generation(root).unwrap().unwrap().id,
+                previous.generation_id
+            );
         }
     }
 

@@ -134,6 +134,7 @@ fn run(root: &Path, command: Commands) -> Result<(), String> {
                 rep.xray_restarted,
                 rep.singbox_restarted
             );
+            admin::print_apply_warnings(&rep);
             Ok(())
         }
         Commands::Plan {
@@ -286,6 +287,7 @@ fn run(root: &Path, command: Commands) -> Result<(), String> {
                 return Err("确认轮换全部节点密钥时需要 --yes".into());
             }
             let report = apply::rotate_node_keys(root).map_err(|e| e.to_string())?;
+            admin::print_apply_warnings(&report);
             println!("节点密钥已轮换并发布批次 {}", report.generation_id);
             Ok(())
         }

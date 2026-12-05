@@ -12,10 +12,12 @@
 
 ## 二、安全与回滚保障
 
-1. **升级前全量加密权限备份**：自动打包现有 `/etc/vps-sub-meter`、`/etc/sbctl`、`/var/lib/sbctl`、`/etc/sub-srv`、`/var/lib/subsrv`、`/etc/letsencrypt/renewal` 等目录至 `/root/pre-vsm-upgrade-<UTC>.tar.gz`（权限 `0600`）。
+1. **仅 root 可读的升级前备份**：自动打包现有 `/etc/vps-sub-meter`、`/etc/sbctl`、`/var/lib/sbctl`、`/etc/sub-srv`、`/var/lib/subsrv`、`/etc/letsencrypt/renewal` 等目录至 `/root/pre-vsm-upgrade-<UTC>.tar.gz`（权限 `0600`）。
 2. **先校验后切换**：迁移生成 `/etc/vps-sub-meter/config.toml` 后先调用 `vsm status` 检验结构合法性，确认无误再停用旧服务。
 3. **订阅凭据迁移**。Gen 1 会生成新令牌，更新后从 `vsm sub` 获取订阅。Gen 2 仅导入活跃令牌，带 `revoked_at` 的已吊销设备凭据会被剔除。已经从 Gen 1 升级且仍在使用旧链接的部署，可以通过 `vsm token rotate` 轮换默认令牌。
 4. **内核预检与事务回滚**：最终 `vsm apply` 通过 `xray run -test -c` 与 `sing-box check -c` 后才写入并重启数据面服务。
+
+升级脚本在替换项目文件前保存回滚快照。安装、迁移、配置应用或后续隧道设置失败时，会尝试恢复旧二进制、配置、密钥、订阅批次和相关服务状态。若回滚未完成，终端会显示恢复快照的路径。系统依赖包、系统账号和外部签发的证书可能保留。
 
 ## 三、常用参数示例
 

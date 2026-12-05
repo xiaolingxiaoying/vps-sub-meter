@@ -395,6 +395,14 @@ parse_argo_ips_file() {
   done <"$file"
 }
 
+print_argo_ips_file() {
+  printf '# Argo 优选 IP 列表（每行一个公网 IPv4，可带国家简写，如 104.16.0.1#HK）\n'
+  local entry
+  for entry in "$@"; do
+    printf '%s\n' "$entry"
+  done
+}
+
 write_argo_ips_file() {
   local file=${1:?}
   shift
@@ -402,13 +410,7 @@ write_argo_ips_file() {
   dir=$(dirname "$file")
   mkdir -p "$dir"
   tmp=$(mktemp "${dir}/.vsm-argo-ips.XXXXXX")
-  {
-    printf '# Argo 优选 IP 列表（每行一个公网 IPv4，可带国家简写，如 104.16.0.1#HK）\n'
-    local entry
-    for entry in "$@"; do
-      printf '%s\n' "$entry"
-    done
-  } >"$tmp"
+  print_argo_ips_file "$@" >"$tmp"
   chmod 0644 "$tmp"
   mv -fT "$tmp" "$file"
 }
@@ -426,11 +428,12 @@ cmd_ips_show() {
 }
 
 cmd_ips_set() {
-  local no_geoip=0 append=0
+  local no_geoip=0 append=0 to_stdout=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --no-geoip) no_geoip=1; shift ;;
       --append) append=1; shift ;;
+      --stdout) to_stdout=1; shift ;;
       *) break ;;
     esac
   done
@@ -526,10 +529,18 @@ cmd_ips_set() {
     fi
   done
 
-  write_argo_ips_file "$file" "${out_entries[@]}"
+  if ((to_stdout)); then
+    print_argo_ips_file "${out_entries[@]}"
+  else
+    write_argo_ips_file "$file" "${out_entries[@]}"
+  fi
 }
 
 cmd_ips_clear() {
+  if [[ ${1:-} == --stdout ]]; then
+    print_argo_ips_file
+    return
+  fi
   local file
   file=$(resolve_preferred_ips_file)
   write_argo_ips_file "$file"
@@ -602,10 +613,10 @@ case "$CMD" in
     cmd_ips_set "$@"
     ;;
   ips-clear)
-    cmd_ips_clear
+    cmd_ips_clear "$@"
     ;;
   *)
-    echo "用法: $0 {setup [--token-stdin|--reuse-token]|refresh [--require-token]|check|disable|ips-path|ips-show|ips-set [--no-geoip] [--append] ...|ips-clear}" >&2
+    echo "用法: $0 {setup [--token-stdin|--reuse-token]|refresh [--require-token]|check|disable|ips-path|ips-show|ips-set [--no-geoip] [--append] [--stdout] ...|ips-clear [--stdout]}" >&2
     exit 2
     ;;
 esac

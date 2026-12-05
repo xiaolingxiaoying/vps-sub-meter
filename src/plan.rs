@@ -184,13 +184,7 @@ pub fn build_plan(
     let mut services = Vec::new();
     let vsm_action = if existing_cfg.is_none() {
         ("start", "首次部署启用订阅服务")
-    } else if existing_cfg.as_ref().is_some_and(|old| {
-        old.server != config.server
-            || old.domain != config.domain
-            || old.argo.enabled != config.argo.enabled
-            || old.argo.loopback_sub_port != config.argo.loopback_sub_port
-            || old.xray_fronts_443() != config.xray_fronts_443()
-    }) {
+    } else if apply::serve_listener_or_tls_changed(existing_cfg.as_ref(), config) {
         ("restart", "订阅监听或 TLS 模式发生变化")
     } else {
         ("keep", "订阅服务监听配置未变")
@@ -318,21 +312,17 @@ fn compute_planned_artifacts(
         .ok()
         .flatten();
     let prev_xray = store::read_to_string_no_follow(&source_root.join(XRAY_CONFIG_REL)).ok();
-    let xray_action = match (&xray_doc, &prev_xray) {
-        (Some(next), Some(prev)) if next == prev => "unchanged",
-        (Some(_), Some(_)) => "update",
-        (Some(_), None) => "create",
-        (None, Some(_)) => "remove",
-        (None, None) => "unchanged",
-    };
+    let xray_action = planned_core_config_action(xray_doc.as_deref(), prev_xray.as_deref());
     artifacts.push(PlannedArtifact {
         kind: "xray_config".into(),
         path: target_display(target_root, XRAY_CONFIG_REL),
         action: xray_action.into(),
         reason: if xray_doc.is_some() {
             "Xray 服务端入站与路由配置"
+        } else if config.any_xray_enabled() {
+            "Xray 配置在应用时校验"
         } else {
-            "Xray 未启用"
+            "Xray 未启用，保留已有配置"
         }
         .into(),
     });
@@ -341,21 +331,17 @@ fn compute_planned_artifacts(
         .ok()
         .flatten();
     let prev_sb = store::read_to_string_no_follow(&source_root.join(SINGBOX_CONFIG_REL)).ok();
-    let sb_action = match (&sb_doc, &prev_sb) {
-        (Some(next), Some(prev)) if next == prev => "unchanged",
-        (Some(_), Some(_)) => "update",
-        (Some(_), None) => "create",
-        (None, Some(_)) => "remove",
-        (None, None) => "unchanged",
-    };
+    let sb_action = planned_core_config_action(sb_doc.as_deref(), prev_sb.as_deref());
     artifacts.push(PlannedArtifact {
         kind: "singbox_config".into(),
         path: target_display(target_root, SINGBOX_CONFIG_REL),
         action: sb_action.into(),
         reason: if sb_doc.is_some() {
             "sing-box 服务端入站配置"
+        } else if config.any_singbox_enabled() {
+            "sing-box 配置在应用时校验"
         } else {
-            "sing-box 未启用"
+            "sing-box 未启用，保留已有配置"
         }
         .into(),
     });
@@ -414,6 +400,14 @@ fn compute_planned_artifacts(
     artifacts
 }
 
+fn planned_core_config_action(next: Option<&str>, previous: Option<&str>) -> &'static str {
+    match (next, previous) {
+        (Some(next), Some(previous)) if next != previous => "update",
+        (Some(_), None) => "create",
+        _ => "unchanged",
+    }
+}
+
 fn probe_bind(bind: &str, port: u16, transport: Transport) -> bool {
     let ip: IpAddr = bind
         .trim()
@@ -444,6 +438,10 @@ mod tests {
         sec.ensure_populated(&cfg, None).unwrap();
         sec.save(dir.path()).unwrap();
 
+        let old_xray = dir.path().join(XRAY_CONFIG_REL);
+        std::fs::create_dir_all(old_xray.parent().unwrap()).unwrap();
+        std::fs::write(&old_xray, "{}").unwrap();
+
         let plan = build_plan(dir.path(), Path::new("/"), &cfg, false).unwrap();
         assert_eq!(plan.mode, "https");
         assert_eq!(plan.base_revision, "");
@@ -456,6 +454,18 @@ mod tests {
                 .iter()
                 .any(|a| a.path == "/etc/vps-sub-meter/sing-box/config.json")
         );
+
+        let xray = plan
+            .artifacts
+            .iter()
+            .find(|a| a.kind == "xray_config")
+            .unwrap();
+        assert_eq!(xray.action, "unchanged");
+        assert!(plan.services.iter().any(|service| {
+            service.unit == "vps-sub-meter-xray.service" && service.action == "stop_disable"
+        }));
+        crate::apply::apply_candidate(dir.path(), cfg).unwrap();
+        assert_eq!(std::fs::read_to_string(old_xray).unwrap(), "{}");
 
         // Sanitized JSON must never contain secrets.
         let serialized = serde_json::to_string(&plan).unwrap();

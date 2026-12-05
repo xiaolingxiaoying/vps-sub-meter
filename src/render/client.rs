@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub use crate::config::is_public_ipv4;
 use crate::config::{Config, WsProtocol, format_url_host, pct};
@@ -89,18 +89,14 @@ pub fn load_argo_preferred_entries(root: &Path, config: &Config) -> Vec<ArgoPref
             })
             .collect();
     }
-    let raw = config.argo.preferred_ips_file.trim();
-    let path = if root == Path::new("/") {
-        PathBuf::from(raw)
-    } else if let Some(rel) = raw.strip_prefix('/') {
-        root.join(rel)
-    } else {
-        root.join(raw)
-    };
-    let Ok(text) = store::read_to_string_no_follow(&path) else {
-        return Vec::new();
-    };
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let path = crate::host_state::resolve_under_root(root, config.argo.preferred_ips_file.trim());
+    store::read_to_string_no_follow(&path)
+        .map(|text| parse_argo_preferred_entries(&text))
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_argo_preferred_entries(text: &str) -> Vec<ArgoPreferredEntry> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
 
@@ -494,6 +490,15 @@ pub fn compile_argo_clients(
     secrets: &Secrets,
 ) -> Result<ClientBundle, CompileError> {
     let preferred = load_argo_preferred_entries(root, config);
+    compile_argo_clients_with_entries(root, config, secrets, preferred)
+}
+
+pub(crate) fn compile_argo_clients_with_entries(
+    root: &Path,
+    config: &Config,
+    secrets: &Secrets,
+    preferred: Vec<ArgoPreferredEntry>,
+) -> Result<ClientBundle, CompileError> {
     let tunnel = config.argo.tunnel_domain.trim();
     let sub_domain = config.argo.sub_domain.trim();
 
@@ -878,6 +883,7 @@ mod tests {
     use super::super::compile_all;
     use super::*;
     use crate::config::{ArgoWsInbound, EngineKind, WsProtocol};
+    use std::path::PathBuf;
 
     fn sample_config() -> Config {
         let mut cfg = Config {

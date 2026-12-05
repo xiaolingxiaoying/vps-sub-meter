@@ -337,6 +337,88 @@ short_id = "01020304"
             tx2 = json.loads((root / "var/lib/vps-sub-meter/runtime/traffic-state.json").read_text(encoding="utf-8"))
             self.assertEqual(tx2, tx1)
 
+    def test_upgrade_failure_restores_binary_files_and_units(self):
+        script = Path(__file__).with_name("upgrade.sh").resolve()
+
+        def bash_path(path):
+            value = path.as_posix()
+            return f"/mnt/{value[0].lower()}{value[2:]}" if value[1] == ":" else value
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = subprocess.run(
+                ["bash", "-c", r"""
+script=$1 root=$2
+set --
+VSM_UPGRADE_SOURCE_ONLY=1 source "$script"
+state=$root/var/lib/vps-sub-meter
+units=$root/etc/systemd/system
+mkdir -p "$state/generations" "$root/usr/local/bin" "$root/etc/vps-sub-meter" "$units"
+printf old >"$root/usr/local/bin/vps-sub-meter"
+printf old >"$root/etc/vps-sub-meter/config.toml"
+printf old >"$state/generations/old"
+printf old >"$units/vps-sub-meter.service"
+printf old >"$root/etc/unrelated"
+old_unit=vps-sub-meter.service
+new_unit=vps-sub-meter-xray.service
+touch "$root/$old_unit.active" "$root/$old_unit.enabled"
+
+systemctl() {
+  local verb=$1 unit=${@: -1}
+  shift
+  case $verb in
+    is-active|is-enabled)
+      local kind=${verb#is-}
+      [[ -f "$root/$unit.$kind" ]] || return 1
+      [[ ${1:-} == --quiet ]] || printf '%s\n' "$kind"
+      ;;
+    start|enable)
+      if [[ $verb == start ]]; then touch "$root/$unit.active"; else touch "$root/$unit.enabled"; fi
+      ;;
+    stop) rm -f -- "$root/$unit.active" ;;
+    disable) rm -f -- "$root/$unit.enabled" ;;
+    list-unit-files|daemon-reload) : ;;
+    *) return 2 ;;
+  esac
+}
+nft() { return 1; }
+WORK_DIR="$root/staging"
+mkdir "$WORK_DIR"
+BACKUP="$root/backup.tar.gz"
+create_verified_backup "$root" "$BACKUP"
+capture_upgrade_rollback "$root" "$WORK_DIR/rollback" v2
+UPGRADE_ROLLBACK=1
+UPGRADE_TOUCHED_SERVICES=1
+UPGRADE_PUBLISHED=0
+trap 'finish_upgrade "$?" "$root"' EXIT
+printf new >"$root/usr/local/bin/vps-sub-meter"
+printf new >"$root/etc/vps-sub-meter/config.toml"
+printf new >"$state/generations/new"
+printf new >"$units/$old_unit"
+printf new >"$units/$new_unit"
+printf unrelated >"$root/etc/unrelated"
+rm -- "$state/generations/old" "$root/$old_unit.active" "$root/$old_unit.enabled"
+touch "$root/$new_unit.active" "$root/$new_unit.enabled"
+exit 41
+""", "_", bash_path(script), bash_path(root)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 41, result.stderr)
+            self.assertFalse((root / "staging").exists(), result.stderr)
+            self.assertTrue((root / "backup.tar.gz").is_file())
+            self.assertEqual((root / "usr/local/bin/vps-sub-meter").read_text(), "old")
+            self.assertEqual((root / "etc/vps-sub-meter/config.toml").read_text(), "old")
+            self.assertEqual((root / "var/lib/vps-sub-meter/generations/old").read_text(), "old")
+            self.assertFalse((root / "var/lib/vps-sub-meter/generations/new").exists())
+            self.assertEqual((root / "etc/systemd/system/vps-sub-meter.service").read_text(), "old")
+            self.assertFalse((root / "etc/systemd/system/vps-sub-meter-xray.service").exists())
+            self.assertTrue((root / "vps-sub-meter.service.active").exists())
+            self.assertTrue((root / "vps-sub-meter.service.enabled").exists())
+            self.assertFalse((root / "vps-sub-meter-xray.service.active").exists())
+            self.assertFalse((root / "vps-sub-meter-xray.service.enabled").exists())
+            self.assertEqual((root / "etc/unrelated").read_text(), "unrelated")
+
     def test_verified_backup_fails_cleanly_and_protects_shared_caddy(self):
         upgrade_sh = str(Path(__file__).with_name("upgrade.sh").resolve())
         if len(upgrade_sh) >= 2 and upgrade_sh[1] == ":":
