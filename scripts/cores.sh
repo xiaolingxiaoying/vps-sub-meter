@@ -12,10 +12,11 @@ ACTION=""
 CORES_ARG=""
 MIGRATE_MANAGED=0
 USE_EXISTING=()
+TEMPLATE_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    ensure|update)
+    ensure|update|template)
       ACTION="$1"
       shift
       ;;
@@ -35,8 +36,13 @@ while [[ $# -gt 0 ]]; do
       MIGRATE_MANAGED=1
       shift
       ;;
+    --templates-dir)
+      TEMPLATE_DIR=${2:?missing templates dir}
+      shift 2
+      ;;
     -h|--help)
       echo "用法: $0 [ensure|update] [--cores xray,sing-box] [--use-existing core=/path] [--migrate-managed] [--root dir]"
+      echo "      $0 template [--templates-dir dir] [--root dir]"
       exit 0
       ;;
     *)
@@ -47,11 +53,20 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$ACTION" ]] || ACTION="ensure"
+if [[ $ACTION != template && -n $TEMPLATE_DIR ]]; then
+  echo '--templates-dir 仅用于 template。' >&2
+  exit 2
+fi
+if [[ $ACTION == template ]] && { [[ -n $CORES_ARG ]] || ((MIGRATE_MANAGED || ${#USE_EXISTING[@]})); }; then
+  echo 'template 不能与内核安装选项一起使用。' >&2
+  exit 2
+fi
 
 prefix="${VSM_ROOT%/}"
 [[ "$VSM_ROOT" == "/" ]] && prefix=""
+script_dir=$(dirname -- "${BASH_SOURCE[0]}")
 if [[ "$VSM_ROOT" == / ]]; then
-  . "$(dirname -- "${BASH_SOURCE[0]}")/operation-lock.sh"
+  . "$script_dir/operation-lock.sh"
   vsm_lock_operation "$VSM_ROOT"
 fi
 
@@ -66,8 +81,9 @@ case "$(uname -m)" in
 esac
 
 at_least() {
-  [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-  [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" == "$2" ]]
+  local current=${1%%+*} required=${2%%+*}
+  [[ $current =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || return 1
+  dpkg --compare-versions "${current/-/~}" ge "${required/-/~}"
 }
 
 ensure_host_state() {
@@ -141,10 +157,10 @@ github_asset_sha256() {
     | sed -n 's/^sha256://p'
 }
 
-install_xray() {
+install_xray() (
   local work asset url expected
   work=$(mktemp -d)
-  trap 'rm -rf "$work"' RETURN
+  trap 'rm -rf "$work"' EXIT
   asset="Xray-linux-${ARCH_XRAY}.zip"
   url="https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/${asset}"
   expected=$(github_asset_sha256 "XTLS/Xray-core" "v${XRAY_VERSION}" "$asset")
@@ -163,12 +179,12 @@ install_xray() {
   unzip -oq "$work/$asset" geoip.dat geosite.dat -d "$MANAGED_XRAY_ASSET_DIR" 2>/dev/null || true
   record_core_state "xray" "managed" "/usr/local/lib/vps-sub-meter/bin/xray" "/usr/local/lib/vps-sub-meter/share/xray"
   echo "Xray v${XRAY_VERSION} 安装完成 (${MANAGED_BIN_DIR}/xray)"
-}
+)
 
-install_singbox() {
+install_singbox() (
   local work asset url expected
   work=$(mktemp -d)
-  trap 'rm -rf "$work"' RETURN
+  trap 'rm -rf "$work"' EXIT
   asset="sing-box-${SING_BOX_VERSION}-linux-${ARCH_SB}.tar.gz"
   url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/${asset}"
   expected=$(github_asset_sha256 "SagerNet/sing-box" "v${SING_BOX_VERSION}" "$asset")
@@ -182,7 +198,7 @@ install_singbox() {
   mv -f "${MANAGED_BIN_DIR}/.sing-box.new" "${MANAGED_BIN_DIR}/sing-box"
   record_core_state "sing_box" "managed" "/usr/local/lib/vps-sub-meter/bin/sing-box" ""
   echo "sing-box v${SING_BOX_VERSION} 安装完成 (${MANAGED_BIN_DIR}/sing-box)"
-}
+)
 
 for spec in "${USE_EXISTING[@]:-}"; do
   [[ -n "$spec" ]] || continue
@@ -271,13 +287,32 @@ if sb_path=$(resolve_core_bin sing-box 2>/dev/null); then
   cur_sb=$("$sb_path" version 2>/dev/null | awk 'NR==1{print $3}' || true)
 fi
 
+defaults_dir="$prefix/usr/local/lib/vps-sub-meter/defaults"
 case "$ACTION" in
   ensure)
     if ((NEED_XRAY)) && ! at_least "${cur_xray:-0.0.0}" "$XRAY_VERSION"; then install_xray; fi
-    if ((NEED_SB)) && ! at_least "${cur_sb:-0.0.0}" "$SING_BOX_VERSION"; then install_singbox; fi
     ;;
   update)
     if ((NEED_XRAY)); then install_xray; fi
-    if ((NEED_SB)); then install_singbox; fi
+    ;;
+  template)
+    if [[ $VSM_ROOT == / && $(/usr/local/bin/vps-sub-meter operation-lock-version 2>/dev/null) != 1 ]]; then
+      echo '当前 vps-sub-meter 不支持发布模板所需的操作锁。' >&2
+      exit 2
+    fi
+    . "$script_dir/sing-box-template.sh"
+    sync_singbox_template "$VSM_ROOT" "$sb_path" "$cur_sb" "${TEMPLATE_DIR:-$defaults_dir}" 1
+    exit 0
     ;;
 esac
+
+if ((NEED_SB)) && { [[ $ACTION == update ]] || ! at_least "${cur_sb:-0.0.0}" "$SING_BOX_VERSION"; }; then
+  install_singbox
+  sb_path="$MANAGED_BIN_DIR/sing-box"
+  cur_sb="$SING_BOX_VERSION"
+fi
+
+if ((NEED_SB)) && [[ -s $defaults_dir/sing-box-1.15.jq && -f $script_dir/sing-box-template.sh ]]; then
+  . "$script_dir/sing-box-template.sh"
+  sync_singbox_template "$VSM_ROOT" "$sb_path" "$cur_sb" "$defaults_dir" 0
+fi

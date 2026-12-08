@@ -238,7 +238,7 @@ rm -f "${prefix}/usr/local/bin/vps-sub-meter" \
       "${prefix}/usr/local/bin/ly"
 lib_dir="${prefix}/usr/local/lib/vps-sub-meter"
 if ((KEEP_CORES)); then
-  rm -f -- "$lib_dir"/{ly.sh,cores.sh,cert.sh,net.sh,argo.sh,migrate-sbctl.sh,migrate_legacy.py,upgrade.sh,uninstall.sh,operation-lock.sh}
+  rm -f -- "$lib_dir"/{ly.sh,cores.sh,sing-box-template.sh,cert.sh,net.sh,argo.sh,migrate-sbctl.sh,migrate_legacy.py,upgrade.sh,uninstall.sh,operation-lock.sh}
   rm -rf -- "$lib_dir/defaults"
   if [[ -d "$lib_dir" ]]; then rmdir -- "$lib_dir" 2>/dev/null || true; fi
 else

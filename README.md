@@ -59,6 +59,7 @@ sudo /usr/local/lib/vps-sub-meter/upgrade.sh
 - 发行默认模板随程序更新，可从 `/usr/local/lib/vps-sub-meter/defaults/` 复制到 `/etc/vps-sub-meter/templates/` 定制。与发行模板一致的旧副本会自动迁回发行默认值，已定制的模板会保留。
 - 密钥仓库：`/etc/vps-sub-meter/secrets.json`（`0600 root:root`，绝不进入订阅目录）
 - 外置客户端模板位于 `/etc/vps-sub-meter/templates/{mihomo.yaml, sing-box.json}`。Mihomo 的 `proxies`、`proxy-groups` 和 sing-box 的 `outbounds` 由生成器填充。路由保留模板规则并插入协议必需规则。
+- 可在 `ly` 的「更新 vps-sub-meter」菜单单独更新 sing-box 订阅模板。模板默认跟随 VPS 内核版本，也可指定客户端版本。详见[升级指南](docs/upgrade.md#单独更新-sing-box-订阅模板)。
 - 运维脚本库：`/usr/local/lib/vps-sub-meter/{cores.sh, cert.sh, net.sh, argo.sh, upgrade.sh, uninstall.sh, migrate_legacy.py, migrate-sbctl.sh}`
 - 已生效配置和订阅批次位于 `/var/lib/vps-sub-meter/{applied-config.json,current.json,generations/}`，同目录保存证书及授权摘要，流量账本位于 `runtime/traffic-state.json`。
 

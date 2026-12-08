@@ -133,8 +133,8 @@ jobs:
           bundle_stage=$(mktemp -d)
           trap 'rm -f "$seed_file"; rm -rf "$bundle_stage"' EXIT
           mkdir -p "$bundle_stage/templates" "$bundle_stage/scripts"
-          install -m 0644 templates/{default-config.toml,mihomo.yaml,sing-box.json} "$bundle_stage/templates/"
-          install -m 0755 scripts/{ly.sh,cores.sh,cert.sh,net.sh,argo.sh,migrate-sbctl.sh,migrate_legacy.py,uninstall.sh,operation-lock.sh} "$bundle_stage/scripts/"
+          install -m 0644 templates/{default-config.toml,mihomo.yaml,sing-box.json,sing-box-1.15.jq} "$bundle_stage/templates/"
+          install -m 0755 scripts/{ly.sh,cores.sh,sing-box-template.sh,cert.sh,net.sh,argo.sh,migrate-sbctl.sh,migrate_legacy.py,uninstall.sh,operation-lock.sh} "$bundle_stage/scripts/"
           install -m 0755 dist/install.sh "$bundle_stage/scripts/install.sh"
           install -m 0755 dist/upgrade.sh "$bundle_stage/scripts/upgrade.sh"
           tar -czf dist/vps-sub-meter-bundle.tar.gz -C "$bundle_stage" templates scripts

@@ -13,12 +13,13 @@ blue()  { echo -e "\033[36m\033[01m$*\033[0m"; }
 
 LOCAL_DIR=""
 FORCE_TEMPLATES=0
-RUNTIME_SCRIPTS=(ly.sh cores.sh cert.sh net.sh argo.sh migrate-sbctl.sh migrate_legacy.py upgrade.sh uninstall.sh operation-lock.sh)
+RUNTIME_SCRIPTS=(ly.sh cores.sh sing-box-template.sh cert.sh net.sh argo.sh migrate-sbctl.sh migrate_legacy.py upgrade.sh uninstall.sh operation-lock.sh)
 DEFAULT_TEMPLATES=(default-config.toml mihomo.yaml sing-box.json)
+SING_BOX_VARIANT=sing-box-1.15.jq
 
 check_payload() {
   local src=$1 f
-  local -a files=(vps-sub-meter)
+  local -a files=(vps-sub-meter "templates/$SING_BOX_VARIANT")
   for f in "${RUNTIME_SCRIPTS[@]}"; do files+=("scripts/$f"); done
   for f in "${DEFAULT_TEMPLATES[@]}"; do files+=("templates/$f"); done
   for f in "${files[@]}"; do
@@ -318,6 +319,7 @@ EOF
     fi
     install -m 0644 "$src/templates/$t" "$lib/defaults/$t"
   done
+  install -m 0644 "$src/templates/$SING_BOX_VARIANT" "$lib/defaults/$SING_BOX_VARIANT"
   install -m 0755 "$src/vps-sub-meter" "${prefix}/usr/local/bin/.vps-sub-meter.new"
   mv -fT "${prefix}/usr/local/bin/.vps-sub-meter.new" "${prefix}/usr/local/bin/vps-sub-meter"
 }

@@ -24,6 +24,7 @@ usage() {
   --from-source       从 GitHub 仓库拉取源码构建并升级（无需等待预编译 Release）
   --branch <name>     配合 --from-source 指定分支（默认 dev）
   --release-only     仅使用已签名的发行包，不回退为源码构建
+  --templates-only   仅从签名发行包更新并发布 sing-box 订阅模板
   --force-templates   清除三个受支持模板的用户覆盖，恢复发行默认版本
   -h, --help          显示此帮助
 EOF
@@ -36,6 +37,7 @@ FROM_SOURCE=0
 SOURCE_BRANCH="dev"
 FORCE_TEMPLATES=0
 RELEASE_ONLY=0
+TEMPLATES_ONLY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -46,6 +48,7 @@ while [[ $# -gt 0 ]]; do
     --branch) SOURCE_BRANCH=${2:?missing branch}; shift 2 ;;
     --force-templates) FORCE_TEMPLATES=1; shift ;;
     --release-only) RELEASE_ONLY=1; shift ;;
+    --templates-only) TEMPLATES_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "未知参数: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -53,6 +56,10 @@ done
 
 if [[ "$RELEASE_ONLY" -eq 1 && ( -n "$LOCAL_DIR" || "$FROM_SOURCE" -eq 1 ) ]]; then
   echo "--release-only 不能用于本地构建或源码升级。" >&2
+  exit 2
+fi
+if ((TEMPLATES_ONLY)) && { ((CHECK_ONLY || RECOVER_ONLY || FROM_SOURCE || FORCE_TEMPLATES)) || [[ -n $LOCAL_DIR ]]; }; then
+  echo '--templates-only 仅用于签名发行包。' >&2
   exit 2
 fi
 
@@ -697,6 +704,10 @@ esac
 
 EXISTING_GEN=$(detect_local_generation)
 ROLLBACK_DIR=/var/lib/vps-sub-meter/.upgrade-rollback
+if ((TEMPLATES_ONLY)) && [[ $EXISTING_GEN != v2 || ! -x /usr/local/bin/vps-sub-meter ]]; then
+  echo '仅支持为已安装的 vps-sub-meter 部署更新订阅模板。' >&2
+  exit 3
+fi
 if [[ "$EXISTING_GEN" == "none" && ! -d "$ROLLBACK_DIR" && $RECOVER_ONLY -eq 0 ]]; then
   echo "未检测到任何历史或现行部署（/etc/vps-sub-meter、/etc/sbctl 或 /etc/sub-srv）。请使用 install.sh 全新安装。" >&2
   exit 3
@@ -727,9 +738,11 @@ if ! flock -n "$upgrade_lock_fd"; then
   exit 2
 fi
 
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-  ca-certificates curl jq openssl socat tar unzip nftables iproute2 >/dev/null
+if ((!TEMPLATES_ONLY)); then
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl jq openssl socat tar unzip nftables iproute2 >/dev/null
+fi
 
 WORK_DIR=$(mktemp -d)
 UPGRADE_ROLLBACK=0
@@ -783,15 +796,17 @@ else
   release_version=$(jq -er '.vps_sub_meter.version | strings' "$WORK_DIR/manifest.json")
   check_release_version "$release_version" /usr/local/bin/vps-sub-meter
 
-  bin_url=$(jq -er '.vps_sub_meter.url' "$WORK_DIR/manifest.json")
-  bin_sha=$(jq -er '.vps_sub_meter.sha256' "$WORK_DIR/manifest.json")
   bundle_url=$(jq -r '.bundle.url // empty' "$WORK_DIR/manifest.json")
   bundle_sha=$(jq -r '.bundle.sha256 // empty' "$WORK_DIR/manifest.json")
 
-  curl --fail --location --silent --show-error "$bin_url" >"$WORK_DIR/vps-sub-meter"
-  printf '%s  %s\n' "$bin_sha" "$WORK_DIR/vps-sub-meter" | sha256sum --check --status
-  check_release_binary_arch "$WORK_DIR/vps-sub-meter" "$arch"
-  chmod 0755 "$WORK_DIR/vps-sub-meter"
+  if ((!TEMPLATES_ONLY)); then
+    bin_url=$(jq -er '.vps_sub_meter.url' "$WORK_DIR/manifest.json")
+    bin_sha=$(jq -er '.vps_sub_meter.sha256' "$WORK_DIR/manifest.json")
+    curl --fail --location --silent --show-error "$bin_url" >"$WORK_DIR/vps-sub-meter"
+    printf '%s  %s\n' "$bin_sha" "$WORK_DIR/vps-sub-meter" | sha256sum --check --status
+    check_release_binary_arch "$WORK_DIR/vps-sub-meter" "$arch"
+    chmod 0755 "$WORK_DIR/vps-sub-meter"
+  fi
 
   if [[ -n "$bundle_url" && -n "$bundle_sha" ]]; then
     curl --fail --location --silent --show-error "$bundle_url" >"$WORK_DIR/bundle.tar.gz"
@@ -799,6 +814,15 @@ else
     tar -xzf "$WORK_DIR/bundle.tar.gz" -C "$WORK_DIR"
   fi
   STAGE_DIR="$WORK_DIR"
+fi
+
+if ((TEMPLATES_ONLY)); then
+  if [[ ! -f $STAGE_DIR/scripts/sing-box-template.sh || ! -f $STAGE_DIR/templates/sing-box-1.15.jq ]]; then
+    echo '此签名发行包不含版本化 sing-box 订阅模板。' >&2
+    exit 2
+  fi
+  bash "$STAGE_DIR/scripts/cores.sh" template --templates-dir "$STAGE_DIR/templates"
+  exit 0
 fi
 
 # Hold the same lock as apply, token updates and checkpoints throughout snapshot/restore.

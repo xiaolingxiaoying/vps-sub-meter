@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -605,6 +606,63 @@ fi
             self.assertTrue((root / "usr/local/lib/vps-sub-meter/bin/sing-box").is_file())
             state2 = (root / "var/lib/vps-sub-meter/host-state.json").read_text(encoding="utf-8")
             self.assertIn('"managed"', state2)
+
+    def test_singbox_template_follows_core_and_preserves_client_pin_and_overrides(self):
+        cores_sh = to_bash_path(REPO_ROOT / "scripts/cores.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root_b = to_bash_path(root)
+            bin_dir = root / "usr/local/bin"
+            bin_dir.mkdir(parents=True)
+            core = bin_dir / "sing-box"
+            core.write_text(
+                '#!/usr/bin/env bash\nif [[ $1 == version ]]; then echo "sing-box version $CORE_VERSION"; fi\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            source = root / "release-templates"
+            source.mkdir()
+            for name in ("sing-box.json", "sing-box-1.15.jq"):
+                shutil.copyfile(REPO_ROOT / "templates" / name, source / name)
+            defaults = root / "usr/local/lib/vps-sub-meter/defaults"
+            shutil.copytree(source, defaults)
+            templates = root / "etc/vps-sub-meter/templates"
+            active = templates / "sing-box.json"
+            pin = templates / "sing-box-client-version"
+
+            ensure = f"bash '{cores_sh}' ensure --root '{root_b}' --cores sing-box"
+            init = run_bash(f"chmod +x '{to_bash_path(core)}'\nCORE_VERSION=1.14.8 {ensure}")
+            self.assertEqual(init.returncode, 0, init.stderr)
+            self.assertEqual(json.loads(active.read_text(encoding="utf-8"))["inbounds"][0]["stack"], "mixed")
+
+            switch = run_bash(f"CORE_VERSION=1.15.0-alpha.17 {ensure}")
+            self.assertEqual(switch.returncode, 0, switch.stderr)
+            self.assertNotIn("stack", json.loads(active.read_text(encoding="utf-8"))["inbounds"][0])
+
+            (templates.parent / "config.toml").touch()
+            vsm = bin_dir / "vps-sub-meter"
+            vsm.write_text("#!/usr/bin/env bash\nexit 7\n", encoding="utf-8", newline="\n")
+            pin.write_bytes(b"1.14\r\n")
+            refresh = f"CORE_VERSION=1.15.0-alpha.17 bash '{cores_sh}' template --root '{root_b}'"
+            failed = run_bash(f"chmod +x '{to_bash_path(vsm)}'\n{refresh}")
+            self.assertEqual(failed.returncode, 7, failed.stderr)
+            self.assertNotIn("stack", json.loads(active.read_text(encoding="utf-8"))["inbounds"][0])
+
+            vsm.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8", newline="\n")
+            newer = json.loads((source / "sing-box.json").read_text(encoding="utf-8"))
+            newer["log"]["level"] = "warn"
+            (source / "sing-box.json").write_text(json.dumps(newer), encoding="utf-8")
+            refreshed = run_bash(f"{refresh} --templates-dir '{to_bash_path(source)}'")
+            self.assertEqual(refreshed.returncode, 0, refreshed.stderr)
+            self.assertEqual(json.loads(active.read_text(encoding="utf-8")), newer)
+            self.assertEqual(json.loads((defaults / "sing-box.json").read_text(encoding="utf-8")), newer)
+
+            custom = b'{"custom":true}\n'
+            active.write_bytes(custom)
+            pin.unlink()
+            preserved = run_bash(f"CORE_VERSION=1.15.0-alpha.17 {ensure}")
+            self.assertEqual(preserved.returncode, 0, preserved.stderr)
+            self.assertEqual(active.read_bytes(), custom)
 
     def test_ly_sh_cloudflared_version_cache_and_main_menu_update_notice(self):
         ly_lines = (REPO_ROOT / "scripts/ly.sh").read_text(encoding="utf-8").splitlines()

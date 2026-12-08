@@ -1762,8 +1762,9 @@ upgrade_vsm() {
     menu_item 1 '检查升级兼容性（只读）'
     menu_item 2 '升级到最新官方 Release'
     menu_item 3 '升级到最新官方 Release（并覆盖部署模板）'
+    menu_item 4 '仅更新 sing-box 订阅模板'
     menu_item 0 '返回主菜单'
-    choose 3 '选择升级操作' 1 || return 0
+    choose 4 '选择升级操作' 1 || return 0
 
     case $answer in
       1)
@@ -1778,6 +1779,14 @@ upgrade_vsm() {
       3)
         confirm '确认升级 vps-sub-meter 并用新版覆盖现有部署模板' 2 || continue
         bash "$script_dir/upgrade.sh" --release-only --force-templates || rc=$?
+        ;;
+      4)
+        confirm '确认从最新签名发行包刷新 sing-box 订阅模板' 2 || continue
+        if ! bash "$script_dir/upgrade.sh" --templates-only; then
+          printf '订阅模板更新失败。\n' >&2
+        fi
+        pause_if_interactive
+        continue
         ;;
     esac
 

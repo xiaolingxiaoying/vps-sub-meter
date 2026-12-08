@@ -39,6 +39,22 @@ sudo bash /usr/local/lib/vps-sub-meter/upgrade.sh --force-templates
 
 在线安装和升级会拒绝低于已安装版本的签名清单。需要回退时，按下文恢复备份或使用可信的本地构建目录。
 
+### 单独更新 sing-box 订阅模板
+
+`ly` →「更新 vps-sub-meter」→「仅更新 sing-box 订阅模板」从最新签名发行包获取模板，并通过当前安装的 `vsm apply` 发布。也可直接运行：
+
+```bash
+sudo bash /usr/local/lib/vps-sub-meter/upgrade.sh --templates-only
+```
+
+项目管理的模板默认跟随 VPS 上的 sing-box。安装或更新内核时会选择相应模板，下一次 `vsm apply` 发布到现有订阅地址。1.14 模板保留 `mixed`，1.15 起使用新版默认 TUN 栈。
+
+同一订阅地址发布一个客户端配置。如果连接同一 VPS 的客户端包含 1.14，可将 `1.14` 写入 `/etc/vps-sub-meter/templates/sing-box-client-version`。更新这个文件后，执行下面的命令用 VPS 已安装的模板重新发布。去掉版本文件后可恢复自动跟随。手工编辑过的 `sing-box.json` 会保留。
+
+```bash
+sudo bash /usr/local/lib/vps-sub-meter/cores.sh template
+```
+
 ## 四、与现有 HTTPS 网站共用主机
 
 在 `ly` 的域名菜单或面板的「域名与 HTTPS」中选外部证书，输入已有证书及私钥的绝对路径。为订阅选一个空闲的 HTTPS 端口，例如 8443。若网站占用 443，也为 REALITY 等启用的节点选择空闲端口。确认前查看部署预览，应用后用 `vsm sub` 获取带新端口的订阅链接和二维码。
