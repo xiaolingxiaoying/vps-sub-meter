@@ -1,0 +1,2603 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index cae97351762e89f6bff191840ee67dc36237d3ca..2cc21a037cab8a9e74e2f1704ace40478616a857 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -8,6 +8,7 @@ import (
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
++	activity "github.com/xtls/xray-core/common/ctx"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+@@ -194,7 +195,7 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
+ 		user = sessionInbound.User
+ 	}
+ 
+-	link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader}
++	link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader, Activity: activity.ActivityFromContext(ctx)}
+ 
+ 	if user != nil && len(user.Email) > 0 {
+ 		p := policyManager.ForLevel(user.Level)
+@@ -265,6 +266,10 @@ func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResu
+ 
+ // Dispatch implements routing.Dispatcher.
+ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*transport.Link, error) {
++	a := activity.ActivityFromContext(ctx)
++	if a != nil && a.Revoked.Err() != nil {
++		return nil, context.Canceled
++	}
+ 	if !destination.IsValid() {
+ 		panic("Dispatcher: Invalid destination.")
+ 	}
+@@ -284,10 +289,27 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+ 
+ 	sniffingRequest := content.SniffingRequest
+ 	inbound, outbound := d.getLink(ctx)
+-	if !sniffingRequest.Enabled {
+-		go d.routedDispatch(ctx, outbound, destination)
+-	} else {
+-		go func() {
++	var stop func() bool
++	var cancel context.CancelFunc
++	if a != nil {
++		if session.TimeoutOnlyFromContext(ctx) {
++			// XUDP may survive its mux carrier, but never an explicit credential revoke.
++			ctx = session.ContextWithTimeoutOnly(context.WithoutCancel(ctx), false)
++		}
++		ctx, cancel = context.WithCancel(ctx)
++		outboundReader := outbound.Reader
++		stop = context.AfterFunc(a.Revoked, func() {
++			cancel()
++			common.Interrupt(inbound.Reader)
++			common.Interrupt(outboundReader)
++		})
++	}
++	a.Go(func() {
++		if stop != nil {
++			defer stop()
++			defer cancel()
++		}
++		if sniffingRequest.Enabled {
+ 			cReader := &cachedReader{
+ 				reader: outbound.Reader.(*pipe.Reader),
+ 			}
+@@ -314,9 +336,9 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+ 					ob.Target = destination
+ 				}
+ 			}
+-			d.routedDispatch(ctx, outbound, destination)
+-		}()
+-	}
++		}
++		d.routedDispatch(ctx, outbound, destination)
++	})
+ 	return inbound, nil
+ }
+ 
+diff --git a/app/proxyman/command/command.go b/app/proxyman/command/command.go
+index 217b2b4f7f64ac1304fdb30ffc60faa8352c5a3a..fcd5fcde6daa6ade473dadb5e54707800ac9217e 100644
+--- a/app/proxyman/command/command.go
++++ b/app/proxyman/command/command.go
+@@ -64,6 +64,21 @@ func (op *RemoveUserOperation) ApplyInbound(ctx context.Context, handler inbound
+ 	return um.RemoveUser(ctx, op.Email)
+ }
+ 
++// ApplyInbound implements InboundOperation for credential-specific revocation.
++func (op *RemoveUserAndDrainOperation) ApplyInbound(ctx context.Context, handler inbound.Handler) error {
++	p, err := getInbound(handler)
++	if err != nil {
++		return err
++	}
++	drainer, ok := p.(interface {
++		RemoveUserAndDrain(context.Context, string, string, string) error
++	})
++	if !ok {
++		return errors.New("inbound does not support credential drain")
++	}
++	return drainer.RemoveUserAndDrain(ctx, op.Email, op.Fingerprint, op.WireFingerprint)
++}
++
+ type handlerServer struct {
+ 	s   *core.Instance
+ 	ihm inbound.Manager
+diff --git a/app/proxyman/command/command.pb.go b/app/proxyman/command/command.pb.go
+index 4becc6ba26093a9133f4cb1ad6ca955ca7c020d1..737421827290a630278b98ccbec77b9615770400 100644
+--- a/app/proxyman/command/command.pb.go
++++ b/app/proxyman/command/command.pb.go
+@@ -112,6 +112,66 @@ func (x *RemoveUserOperation) GetEmail() string {
+ 	return ""
+ }
+ 
++type RemoveUserAndDrainOperation struct {
++	state           protoimpl.MessageState `protogen:"open.v1"`
++	Email           string                 `protobuf:"bytes,1,opt,name=email,proto3" json:"email,omitempty"`
++	Fingerprint     string                 `protobuf:"bytes,2,opt,name=fingerprint,proto3" json:"fingerprint,omitempty"`
++	WireFingerprint string                 `protobuf:"bytes,3,opt,name=wire_fingerprint,json=wireFingerprint,proto3" json:"wire_fingerprint,omitempty"`
++	unknownFields   protoimpl.UnknownFields
++	sizeCache       protoimpl.SizeCache
++}
++
++func (x *RemoveUserAndDrainOperation) Reset() {
++	*x = RemoveUserAndDrainOperation{}
++	mi := &file_app_proxyman_command_command_proto_msgTypes[2]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *RemoveUserAndDrainOperation) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*RemoveUserAndDrainOperation) ProtoMessage() {}
++
++func (x *RemoveUserAndDrainOperation) ProtoReflect() protoreflect.Message {
++	mi := &file_app_proxyman_command_command_proto_msgTypes[2]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use RemoveUserAndDrainOperation.ProtoReflect.Descriptor instead.
++func (*RemoveUserAndDrainOperation) Descriptor() ([]byte, []int) {
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{2}
++}
++
++func (x *RemoveUserAndDrainOperation) GetEmail() string {
++	if x != nil {
++		return x.Email
++	}
++	return ""
++}
++
++func (x *RemoveUserAndDrainOperation) GetFingerprint() string {
++	if x != nil {
++		return x.Fingerprint
++	}
++	return ""
++}
++
++func (x *RemoveUserAndDrainOperation) GetWireFingerprint() string {
++	if x != nil {
++		return x.WireFingerprint
++	}
++	return ""
++}
++
+ type AddInboundRequest struct {
+ 	state         protoimpl.MessageState     `protogen:"open.v1"`
+ 	Inbound       *core.InboundHandlerConfig `protobuf:"bytes,1,opt,name=inbound,proto3" json:"inbound,omitempty"`
+@@ -121,7 +181,7 @@ type AddInboundRequest struct {
+ 
+ func (x *AddInboundRequest) Reset() {
+ 	*x = AddInboundRequest{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[2]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[3]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -133,7 +193,7 @@ func (x *AddInboundRequest) String() string {
+ func (*AddInboundRequest) ProtoMessage() {}
+ 
+ func (x *AddInboundRequest) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[2]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[3]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -146,7 +206,7 @@ func (x *AddInboundRequest) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use AddInboundRequest.ProtoReflect.Descriptor instead.
+ func (*AddInboundRequest) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{2}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{3}
+ }
+ 
+ func (x *AddInboundRequest) GetInbound() *core.InboundHandlerConfig {
+@@ -164,7 +224,7 @@ type AddInboundResponse struct {
+ 
+ func (x *AddInboundResponse) Reset() {
+ 	*x = AddInboundResponse{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[3]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[4]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -176,7 +236,7 @@ func (x *AddInboundResponse) String() string {
+ func (*AddInboundResponse) ProtoMessage() {}
+ 
+ func (x *AddInboundResponse) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[3]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[4]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -189,7 +249,7 @@ func (x *AddInboundResponse) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use AddInboundResponse.ProtoReflect.Descriptor instead.
+ func (*AddInboundResponse) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{3}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{4}
+ }
+ 
+ type RemoveInboundRequest struct {
+@@ -201,7 +261,7 @@ type RemoveInboundRequest struct {
+ 
+ func (x *RemoveInboundRequest) Reset() {
+ 	*x = RemoveInboundRequest{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[4]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[5]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -213,7 +273,7 @@ func (x *RemoveInboundRequest) String() string {
+ func (*RemoveInboundRequest) ProtoMessage() {}
+ 
+ func (x *RemoveInboundRequest) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[4]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[5]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -226,7 +286,7 @@ func (x *RemoveInboundRequest) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use RemoveInboundRequest.ProtoReflect.Descriptor instead.
+ func (*RemoveInboundRequest) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{4}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{5}
+ }
+ 
+ func (x *RemoveInboundRequest) GetTag() string {
+@@ -244,7 +304,7 @@ type RemoveInboundResponse struct {
+ 
+ func (x *RemoveInboundResponse) Reset() {
+ 	*x = RemoveInboundResponse{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[5]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[6]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -256,7 +316,7 @@ func (x *RemoveInboundResponse) String() string {
+ func (*RemoveInboundResponse) ProtoMessage() {}
+ 
+ func (x *RemoveInboundResponse) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[5]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[6]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -269,7 +329,7 @@ func (x *RemoveInboundResponse) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use RemoveInboundResponse.ProtoReflect.Descriptor instead.
+ func (*RemoveInboundResponse) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{5}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{6}
+ }
+ 
+ type AlterInboundRequest struct {
+@@ -282,7 +342,7 @@ type AlterInboundRequest struct {
+ 
+ func (x *AlterInboundRequest) Reset() {
+ 	*x = AlterInboundRequest{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[6]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[7]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -294,7 +354,7 @@ func (x *AlterInboundRequest) String() string {
+ func (*AlterInboundRequest) ProtoMessage() {}
+ 
+ func (x *AlterInboundRequest) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[6]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[7]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -307,7 +367,7 @@ func (x *AlterInboundRequest) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use AlterInboundRequest.ProtoReflect.Descriptor instead.
+ func (*AlterInboundRequest) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{6}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{7}
+ }
+ 
+ func (x *AlterInboundRequest) GetTag() string {
+@@ -332,7 +392,7 @@ type AlterInboundResponse struct {
+ 
+ func (x *AlterInboundResponse) Reset() {
+ 	*x = AlterInboundResponse{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[7]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[8]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -344,7 +404,7 @@ func (x *AlterInboundResponse) String() string {
+ func (*AlterInboundResponse) ProtoMessage() {}
+ 
+ func (x *AlterInboundResponse) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[7]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[8]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -357,7 +417,7 @@ func (x *AlterInboundResponse) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use AlterInboundResponse.ProtoReflect.Descriptor instead.
+ func (*AlterInboundResponse) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{7}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{8}
+ }
+ 
+ type ListInboundsRequest struct {
+@@ -369,7 +429,7 @@ type ListInboundsRequest struct {
+ 
+ func (x *ListInboundsRequest) Reset() {
+ 	*x = ListInboundsRequest{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[8]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[9]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -381,7 +441,7 @@ func (x *ListInboundsRequest) String() string {
+ func (*ListInboundsRequest) ProtoMessage() {}
+ 
+ func (x *ListInboundsRequest) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[8]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[9]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -394,7 +454,7 @@ func (x *ListInboundsRequest) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use ListInboundsRequest.ProtoReflect.Descriptor instead.
+ func (*ListInboundsRequest) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{8}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{9}
+ }
+ 
+ func (x *ListInboundsRequest) GetIsOnlyTags() bool {
+@@ -413,7 +473,7 @@ type ListInboundsResponse struct {
+ 
+ func (x *ListInboundsResponse) Reset() {
+ 	*x = ListInboundsResponse{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[9]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[10]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -425,7 +485,7 @@ func (x *ListInboundsResponse) String() string {
+ func (*ListInboundsResponse) ProtoMessage() {}
+ 
+ func (x *ListInboundsResponse) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[9]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[10]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -438,7 +498,7 @@ func (x *ListInboundsResponse) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use ListInboundsResponse.ProtoReflect.Descriptor instead.
+ func (*ListInboundsResponse) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{9}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{10}
+ }
+ 
+ func (x *ListInboundsResponse) GetInbounds() []*core.InboundHandlerConfig {
+@@ -458,7 +518,7 @@ type GetInboundUserRequest struct {
+ 
+ func (x *GetInboundUserRequest) Reset() {
+ 	*x = GetInboundUserRequest{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[10]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[11]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -470,7 +530,7 @@ func (x *GetInboundUserRequest) String() string {
+ func (*GetInboundUserRequest) ProtoMessage() {}
+ 
+ func (x *GetInboundUserRequest) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[10]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[11]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -483,7 +543,7 @@ func (x *GetInboundUserRequest) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use GetInboundUserRequest.ProtoReflect.Descriptor instead.
+ func (*GetInboundUserRequest) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{10}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{11}
+ }
+ 
+ func (x *GetInboundUserRequest) GetTag() string {
+@@ -509,7 +569,7 @@ type GetInboundUserResponse struct {
+ 
+ func (x *GetInboundUserResponse) Reset() {
+ 	*x = GetInboundUserResponse{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[11]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[12]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -521,7 +581,7 @@ func (x *GetInboundUserResponse) String() string {
+ func (*GetInboundUserResponse) ProtoMessage() {}
+ 
+ func (x *GetInboundUserResponse) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[11]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[12]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -534,7 +594,7 @@ func (x *GetInboundUserResponse) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use GetInboundUserResponse.ProtoReflect.Descriptor instead.
+ func (*GetInboundUserResponse) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{11}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{12}
+ }
+ 
+ func (x *GetInboundUserResponse) GetUsers() []*protocol.User {
+@@ -553,7 +613,7 @@ type GetInboundUsersCountResponse struct {
+ 
+ func (x *GetInboundUsersCountResponse) Reset() {
+ 	*x = GetInboundUsersCountResponse{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[12]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[13]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -565,7 +625,7 @@ func (x *GetInboundUsersCountResponse) String() string {
+ func (*GetInboundUsersCountResponse) ProtoMessage() {}
+ 
+ func (x *GetInboundUsersCountResponse) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[12]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[13]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -578,7 +638,7 @@ func (x *GetInboundUsersCountResponse) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use GetInboundUsersCountResponse.ProtoReflect.Descriptor instead.
+ func (*GetInboundUsersCountResponse) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{12}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{13}
+ }
+ 
+ func (x *GetInboundUsersCountResponse) GetCount() int64 {
+@@ -597,7 +657,7 @@ type AddOutboundRequest struct {
+ 
+ func (x *AddOutboundRequest) Reset() {
+ 	*x = AddOutboundRequest{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[13]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[14]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -609,7 +669,7 @@ func (x *AddOutboundRequest) String() string {
+ func (*AddOutboundRequest) ProtoMessage() {}
+ 
+ func (x *AddOutboundRequest) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[13]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[14]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -622,7 +682,7 @@ func (x *AddOutboundRequest) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use AddOutboundRequest.ProtoReflect.Descriptor instead.
+ func (*AddOutboundRequest) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{13}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{14}
+ }
+ 
+ func (x *AddOutboundRequest) GetOutbound() *core.OutboundHandlerConfig {
+@@ -640,7 +700,7 @@ type AddOutboundResponse struct {
+ 
+ func (x *AddOutboundResponse) Reset() {
+ 	*x = AddOutboundResponse{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[14]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[15]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -652,7 +712,7 @@ func (x *AddOutboundResponse) String() string {
+ func (*AddOutboundResponse) ProtoMessage() {}
+ 
+ func (x *AddOutboundResponse) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[14]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[15]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -665,7 +725,7 @@ func (x *AddOutboundResponse) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use AddOutboundResponse.ProtoReflect.Descriptor instead.
+ func (*AddOutboundResponse) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{14}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{15}
+ }
+ 
+ type RemoveOutboundRequest struct {
+@@ -677,7 +737,7 @@ type RemoveOutboundRequest struct {
+ 
+ func (x *RemoveOutboundRequest) Reset() {
+ 	*x = RemoveOutboundRequest{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[15]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[16]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -689,7 +749,7 @@ func (x *RemoveOutboundRequest) String() string {
+ func (*RemoveOutboundRequest) ProtoMessage() {}
+ 
+ func (x *RemoveOutboundRequest) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[15]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[16]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -702,7 +762,7 @@ func (x *RemoveOutboundRequest) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use RemoveOutboundRequest.ProtoReflect.Descriptor instead.
+ func (*RemoveOutboundRequest) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{15}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{16}
+ }
+ 
+ func (x *RemoveOutboundRequest) GetTag() string {
+@@ -720,7 +780,7 @@ type RemoveOutboundResponse struct {
+ 
+ func (x *RemoveOutboundResponse) Reset() {
+ 	*x = RemoveOutboundResponse{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[16]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[17]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -732,7 +792,7 @@ func (x *RemoveOutboundResponse) String() string {
+ func (*RemoveOutboundResponse) ProtoMessage() {}
+ 
+ func (x *RemoveOutboundResponse) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[16]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[17]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -745,7 +805,7 @@ func (x *RemoveOutboundResponse) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use RemoveOutboundResponse.ProtoReflect.Descriptor instead.
+ func (*RemoveOutboundResponse) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{16}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{17}
+ }
+ 
+ type AlterOutboundRequest struct {
+@@ -758,7 +818,7 @@ type AlterOutboundRequest struct {
+ 
+ func (x *AlterOutboundRequest) Reset() {
+ 	*x = AlterOutboundRequest{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[17]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[18]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -770,7 +830,7 @@ func (x *AlterOutboundRequest) String() string {
+ func (*AlterOutboundRequest) ProtoMessage() {}
+ 
+ func (x *AlterOutboundRequest) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[17]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[18]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -783,7 +843,7 @@ func (x *AlterOutboundRequest) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use AlterOutboundRequest.ProtoReflect.Descriptor instead.
+ func (*AlterOutboundRequest) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{17}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{18}
+ }
+ 
+ func (x *AlterOutboundRequest) GetTag() string {
+@@ -808,7 +868,7 @@ type AlterOutboundResponse struct {
+ 
+ func (x *AlterOutboundResponse) Reset() {
+ 	*x = AlterOutboundResponse{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[18]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[19]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -820,7 +880,7 @@ func (x *AlterOutboundResponse) String() string {
+ func (*AlterOutboundResponse) ProtoMessage() {}
+ 
+ func (x *AlterOutboundResponse) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[18]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[19]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -833,7 +893,7 @@ func (x *AlterOutboundResponse) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use AlterOutboundResponse.ProtoReflect.Descriptor instead.
+ func (*AlterOutboundResponse) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{18}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{19}
+ }
+ 
+ type ListOutboundsRequest struct {
+@@ -844,7 +904,7 @@ type ListOutboundsRequest struct {
+ 
+ func (x *ListOutboundsRequest) Reset() {
+ 	*x = ListOutboundsRequest{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[19]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[20]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -856,7 +916,7 @@ func (x *ListOutboundsRequest) String() string {
+ func (*ListOutboundsRequest) ProtoMessage() {}
+ 
+ func (x *ListOutboundsRequest) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[19]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[20]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -869,7 +929,7 @@ func (x *ListOutboundsRequest) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use ListOutboundsRequest.ProtoReflect.Descriptor instead.
+ func (*ListOutboundsRequest) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{19}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{20}
+ }
+ 
+ type ListOutboundsResponse struct {
+@@ -881,7 +941,7 @@ type ListOutboundsResponse struct {
+ 
+ func (x *ListOutboundsResponse) Reset() {
+ 	*x = ListOutboundsResponse{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[20]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[21]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -893,7 +953,7 @@ func (x *ListOutboundsResponse) String() string {
+ func (*ListOutboundsResponse) ProtoMessage() {}
+ 
+ func (x *ListOutboundsResponse) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[20]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[21]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -906,7 +966,7 @@ func (x *ListOutboundsResponse) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use ListOutboundsResponse.ProtoReflect.Descriptor instead.
+ func (*ListOutboundsResponse) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{20}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{21}
+ }
+ 
+ func (x *ListOutboundsResponse) GetOutbounds() []*core.OutboundHandlerConfig {
+@@ -924,7 +984,7 @@ type Config struct {
+ 
+ func (x *Config) Reset() {
+ 	*x = Config{}
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[21]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[22]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -936,7 +996,7 @@ func (x *Config) String() string {
+ func (*Config) ProtoMessage() {}
+ 
+ func (x *Config) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_proxyman_command_command_proto_msgTypes[21]
++	mi := &file_app_proxyman_command_command_proto_msgTypes[22]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -949,7 +1009,7 @@ func (x *Config) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Config.ProtoReflect.Descriptor instead.
+ func (*Config) Descriptor() ([]byte, []int) {
+-	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{21}
++	return file_app_proxyman_command_command_proto_rawDescGZIP(), []int{22}
+ }
+ 
+ var File_app_proxyman_command_command_proto protoreflect.FileDescriptor
+@@ -960,7 +1020,11 @@ const file_app_proxyman_command_command_proto_rawDesc = "" +
+ 	"\x10AddUserOperation\x12.\n" +
+ 	"\x04user\x18\x01 \x01(\v2\x1a.xray.common.protocol.UserR\x04user\"+\n" +
+ 	"\x13RemoveUserOperation\x12\x14\n" +
+-	"\x05email\x18\x01 \x01(\tR\x05email\"N\n" +
++	"\x05email\x18\x01 \x01(\tR\x05email\"\x80\x01\n" +
++	"\x1bRemoveUserAndDrainOperation\x12\x14\n" +
++	"\x05email\x18\x01 \x01(\tR\x05email\x12 \n" +
++	"\vfingerprint\x18\x02 \x01(\tR\vfingerprint\x12)\n" +
++	"\x10wire_fingerprint\x18\x03 \x01(\tR\x0fwireFingerprint\"N\n" +
+ 	"\x11AddInboundRequest\x129\n" +
+ 	"\ainbound\x18\x01 \x01(\v2\x1f.xray.core.InboundHandlerConfigR\ainbound\"\x14\n" +
+ 	"\x12AddInboundResponse\"(\n" +
+@@ -1024,64 +1088,65 @@ func file_app_proxyman_command_command_proto_rawDescGZIP() []byte {
+ 	return file_app_proxyman_command_command_proto_rawDescData
+ }
+ 
+-var file_app_proxyman_command_command_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
++var file_app_proxyman_command_command_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
+ var file_app_proxyman_command_command_proto_goTypes = []any{
+ 	(*AddUserOperation)(nil),             // 0: xray.app.proxyman.command.AddUserOperation
+ 	(*RemoveUserOperation)(nil),          // 1: xray.app.proxyman.command.RemoveUserOperation
+-	(*AddInboundRequest)(nil),            // 2: xray.app.proxyman.command.AddInboundRequest
+-	(*AddInboundResponse)(nil),           // 3: xray.app.proxyman.command.AddInboundResponse
+-	(*RemoveInboundRequest)(nil),         // 4: xray.app.proxyman.command.RemoveInboundRequest
+-	(*RemoveInboundResponse)(nil),        // 5: xray.app.proxyman.command.RemoveInboundResponse
+-	(*AlterInboundRequest)(nil),          // 6: xray.app.proxyman.command.AlterInboundRequest
+-	(*AlterInboundResponse)(nil),         // 7: xray.app.proxyman.command.AlterInboundResponse
+-	(*ListInboundsRequest)(nil),          // 8: xray.app.proxyman.command.ListInboundsRequest
+-	(*ListInboundsResponse)(nil),         // 9: xray.app.proxyman.command.ListInboundsResponse
+-	(*GetInboundUserRequest)(nil),        // 10: xray.app.proxyman.command.GetInboundUserRequest
+-	(*GetInboundUserResponse)(nil),       // 11: xray.app.proxyman.command.GetInboundUserResponse
+-	(*GetInboundUsersCountResponse)(nil), // 12: xray.app.proxyman.command.GetInboundUsersCountResponse
+-	(*AddOutboundRequest)(nil),           // 13: xray.app.proxyman.command.AddOutboundRequest
+-	(*AddOutboundResponse)(nil),          // 14: xray.app.proxyman.command.AddOutboundResponse
+-	(*RemoveOutboundRequest)(nil),        // 15: xray.app.proxyman.command.RemoveOutboundRequest
+-	(*RemoveOutboundResponse)(nil),       // 16: xray.app.proxyman.command.RemoveOutboundResponse
+-	(*AlterOutboundRequest)(nil),         // 17: xray.app.proxyman.command.AlterOutboundRequest
+-	(*AlterOutboundResponse)(nil),        // 18: xray.app.proxyman.command.AlterOutboundResponse
+-	(*ListOutboundsRequest)(nil),         // 19: xray.app.proxyman.command.ListOutboundsRequest
+-	(*ListOutboundsResponse)(nil),        // 20: xray.app.proxyman.command.ListOutboundsResponse
+-	(*Config)(nil),                       // 21: xray.app.proxyman.command.Config
+-	(*protocol.User)(nil),                // 22: xray.common.protocol.User
+-	(*core.InboundHandlerConfig)(nil),    // 23: xray.core.InboundHandlerConfig
+-	(*serial.TypedMessage)(nil),          // 24: xray.common.serial.TypedMessage
+-	(*core.OutboundHandlerConfig)(nil),   // 25: xray.core.OutboundHandlerConfig
++	(*RemoveUserAndDrainOperation)(nil),  // 2: xray.app.proxyman.command.RemoveUserAndDrainOperation
++	(*AddInboundRequest)(nil),            // 3: xray.app.proxyman.command.AddInboundRequest
++	(*AddInboundResponse)(nil),           // 4: xray.app.proxyman.command.AddInboundResponse
++	(*RemoveInboundRequest)(nil),         // 5: xray.app.proxyman.command.RemoveInboundRequest
++	(*RemoveInboundResponse)(nil),        // 6: xray.app.proxyman.command.RemoveInboundResponse
++	(*AlterInboundRequest)(nil),          // 7: xray.app.proxyman.command.AlterInboundRequest
++	(*AlterInboundResponse)(nil),         // 8: xray.app.proxyman.command.AlterInboundResponse
++	(*ListInboundsRequest)(nil),          // 9: xray.app.proxyman.command.ListInboundsRequest
++	(*ListInboundsResponse)(nil),         // 10: xray.app.proxyman.command.ListInboundsResponse
++	(*GetInboundUserRequest)(nil),        // 11: xray.app.proxyman.command.GetInboundUserRequest
++	(*GetInboundUserResponse)(nil),       // 12: xray.app.proxyman.command.GetInboundUserResponse
++	(*GetInboundUsersCountResponse)(nil), // 13: xray.app.proxyman.command.GetInboundUsersCountResponse
++	(*AddOutboundRequest)(nil),           // 14: xray.app.proxyman.command.AddOutboundRequest
++	(*AddOutboundResponse)(nil),          // 15: xray.app.proxyman.command.AddOutboundResponse
++	(*RemoveOutboundRequest)(nil),        // 16: xray.app.proxyman.command.RemoveOutboundRequest
++	(*RemoveOutboundResponse)(nil),       // 17: xray.app.proxyman.command.RemoveOutboundResponse
++	(*AlterOutboundRequest)(nil),         // 18: xray.app.proxyman.command.AlterOutboundRequest
++	(*AlterOutboundResponse)(nil),        // 19: xray.app.proxyman.command.AlterOutboundResponse
++	(*ListOutboundsRequest)(nil),         // 20: xray.app.proxyman.command.ListOutboundsRequest
++	(*ListOutboundsResponse)(nil),        // 21: xray.app.proxyman.command.ListOutboundsResponse
++	(*Config)(nil),                       // 22: xray.app.proxyman.command.Config
++	(*protocol.User)(nil),                // 23: xray.common.protocol.User
++	(*core.InboundHandlerConfig)(nil),    // 24: xray.core.InboundHandlerConfig
++	(*serial.TypedMessage)(nil),          // 25: xray.common.serial.TypedMessage
++	(*core.OutboundHandlerConfig)(nil),   // 26: xray.core.OutboundHandlerConfig
+ }
+ var file_app_proxyman_command_command_proto_depIdxs = []int32{
+-	22, // 0: xray.app.proxyman.command.AddUserOperation.user:type_name -> xray.common.protocol.User
+-	23, // 1: xray.app.proxyman.command.AddInboundRequest.inbound:type_name -> xray.core.InboundHandlerConfig
+-	24, // 2: xray.app.proxyman.command.AlterInboundRequest.operation:type_name -> xray.common.serial.TypedMessage
+-	23, // 3: xray.app.proxyman.command.ListInboundsResponse.inbounds:type_name -> xray.core.InboundHandlerConfig
+-	22, // 4: xray.app.proxyman.command.GetInboundUserResponse.users:type_name -> xray.common.protocol.User
+-	25, // 5: xray.app.proxyman.command.AddOutboundRequest.outbound:type_name -> xray.core.OutboundHandlerConfig
+-	24, // 6: xray.app.proxyman.command.AlterOutboundRequest.operation:type_name -> xray.common.serial.TypedMessage
+-	25, // 7: xray.app.proxyman.command.ListOutboundsResponse.outbounds:type_name -> xray.core.OutboundHandlerConfig
+-	2,  // 8: xray.app.proxyman.command.HandlerService.AddInbound:input_type -> xray.app.proxyman.command.AddInboundRequest
+-	4,  // 9: xray.app.proxyman.command.HandlerService.RemoveInbound:input_type -> xray.app.proxyman.command.RemoveInboundRequest
+-	6,  // 10: xray.app.proxyman.command.HandlerService.AlterInbound:input_type -> xray.app.proxyman.command.AlterInboundRequest
+-	8,  // 11: xray.app.proxyman.command.HandlerService.ListInbounds:input_type -> xray.app.proxyman.command.ListInboundsRequest
+-	10, // 12: xray.app.proxyman.command.HandlerService.GetInboundUsers:input_type -> xray.app.proxyman.command.GetInboundUserRequest
+-	10, // 13: xray.app.proxyman.command.HandlerService.GetInboundUsersCount:input_type -> xray.app.proxyman.command.GetInboundUserRequest
+-	13, // 14: xray.app.proxyman.command.HandlerService.AddOutbound:input_type -> xray.app.proxyman.command.AddOutboundRequest
+-	15, // 15: xray.app.proxyman.command.HandlerService.RemoveOutbound:input_type -> xray.app.proxyman.command.RemoveOutboundRequest
+-	17, // 16: xray.app.proxyman.command.HandlerService.AlterOutbound:input_type -> xray.app.proxyman.command.AlterOutboundRequest
+-	19, // 17: xray.app.proxyman.command.HandlerService.ListOutbounds:input_type -> xray.app.proxyman.command.ListOutboundsRequest
+-	3,  // 18: xray.app.proxyman.command.HandlerService.AddInbound:output_type -> xray.app.proxyman.command.AddInboundResponse
+-	5,  // 19: xray.app.proxyman.command.HandlerService.RemoveInbound:output_type -> xray.app.proxyman.command.RemoveInboundResponse
+-	7,  // 20: xray.app.proxyman.command.HandlerService.AlterInbound:output_type -> xray.app.proxyman.command.AlterInboundResponse
+-	9,  // 21: xray.app.proxyman.command.HandlerService.ListInbounds:output_type -> xray.app.proxyman.command.ListInboundsResponse
+-	11, // 22: xray.app.proxyman.command.HandlerService.GetInboundUsers:output_type -> xray.app.proxyman.command.GetInboundUserResponse
+-	12, // 23: xray.app.proxyman.command.HandlerService.GetInboundUsersCount:output_type -> xray.app.proxyman.command.GetInboundUsersCountResponse
+-	14, // 24: xray.app.proxyman.command.HandlerService.AddOutbound:output_type -> xray.app.proxyman.command.AddOutboundResponse
+-	16, // 25: xray.app.proxyman.command.HandlerService.RemoveOutbound:output_type -> xray.app.proxyman.command.RemoveOutboundResponse
+-	18, // 26: xray.app.proxyman.command.HandlerService.AlterOutbound:output_type -> xray.app.proxyman.command.AlterOutboundResponse
+-	20, // 27: xray.app.proxyman.command.HandlerService.ListOutbounds:output_type -> xray.app.proxyman.command.ListOutboundsResponse
++	23, // 0: xray.app.proxyman.command.AddUserOperation.user:type_name -> xray.common.protocol.User
++	24, // 1: xray.app.proxyman.command.AddInboundRequest.inbound:type_name -> xray.core.InboundHandlerConfig
++	25, // 2: xray.app.proxyman.command.AlterInboundRequest.operation:type_name -> xray.common.serial.TypedMessage
++	24, // 3: xray.app.proxyman.command.ListInboundsResponse.inbounds:type_name -> xray.core.InboundHandlerConfig
++	23, // 4: xray.app.proxyman.command.GetInboundUserResponse.users:type_name -> xray.common.protocol.User
++	26, // 5: xray.app.proxyman.command.AddOutboundRequest.outbound:type_name -> xray.core.OutboundHandlerConfig
++	25, // 6: xray.app.proxyman.command.AlterOutboundRequest.operation:type_name -> xray.common.serial.TypedMessage
++	26, // 7: xray.app.proxyman.command.ListOutboundsResponse.outbounds:type_name -> xray.core.OutboundHandlerConfig
++	3,  // 8: xray.app.proxyman.command.HandlerService.AddInbound:input_type -> xray.app.proxyman.command.AddInboundRequest
++	5,  // 9: xray.app.proxyman.command.HandlerService.RemoveInbound:input_type -> xray.app.proxyman.command.RemoveInboundRequest
++	7,  // 10: xray.app.proxyman.command.HandlerService.AlterInbound:input_type -> xray.app.proxyman.command.AlterInboundRequest
++	9,  // 11: xray.app.proxyman.command.HandlerService.ListInbounds:input_type -> xray.app.proxyman.command.ListInboundsRequest
++	11, // 12: xray.app.proxyman.command.HandlerService.GetInboundUsers:input_type -> xray.app.proxyman.command.GetInboundUserRequest
++	11, // 13: xray.app.proxyman.command.HandlerService.GetInboundUsersCount:input_type -> xray.app.proxyman.command.GetInboundUserRequest
++	14, // 14: xray.app.proxyman.command.HandlerService.AddOutbound:input_type -> xray.app.proxyman.command.AddOutboundRequest
++	16, // 15: xray.app.proxyman.command.HandlerService.RemoveOutbound:input_type -> xray.app.proxyman.command.RemoveOutboundRequest
++	18, // 16: xray.app.proxyman.command.HandlerService.AlterOutbound:input_type -> xray.app.proxyman.command.AlterOutboundRequest
++	20, // 17: xray.app.proxyman.command.HandlerService.ListOutbounds:input_type -> xray.app.proxyman.command.ListOutboundsRequest
++	4,  // 18: xray.app.proxyman.command.HandlerService.AddInbound:output_type -> xray.app.proxyman.command.AddInboundResponse
++	6,  // 19: xray.app.proxyman.command.HandlerService.RemoveInbound:output_type -> xray.app.proxyman.command.RemoveInboundResponse
++	8,  // 20: xray.app.proxyman.command.HandlerService.AlterInbound:output_type -> xray.app.proxyman.command.AlterInboundResponse
++	10, // 21: xray.app.proxyman.command.HandlerService.ListInbounds:output_type -> xray.app.proxyman.command.ListInboundsResponse
++	12, // 22: xray.app.proxyman.command.HandlerService.GetInboundUsers:output_type -> xray.app.proxyman.command.GetInboundUserResponse
++	13, // 23: xray.app.proxyman.command.HandlerService.GetInboundUsersCount:output_type -> xray.app.proxyman.command.GetInboundUsersCountResponse
++	15, // 24: xray.app.proxyman.command.HandlerService.AddOutbound:output_type -> xray.app.proxyman.command.AddOutboundResponse
++	17, // 25: xray.app.proxyman.command.HandlerService.RemoveOutbound:output_type -> xray.app.proxyman.command.RemoveOutboundResponse
++	19, // 26: xray.app.proxyman.command.HandlerService.AlterOutbound:output_type -> xray.app.proxyman.command.AlterOutboundResponse
++	21, // 27: xray.app.proxyman.command.HandlerService.ListOutbounds:output_type -> xray.app.proxyman.command.ListOutboundsResponse
+ 	18, // [18:28] is the sub-list for method output_type
+ 	8,  // [8:18] is the sub-list for method input_type
+ 	8,  // [8:8] is the sub-list for extension type_name
+@@ -1100,7 +1165,7 @@ func file_app_proxyman_command_command_proto_init() {
+ 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
+ 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_app_proxyman_command_command_proto_rawDesc), len(file_app_proxyman_command_command_proto_rawDesc)),
+ 			NumEnums:      0,
+-			NumMessages:   22,
++			NumMessages:   23,
+ 			NumExtensions: 0,
+ 			NumServices:   1,
+ 		},
+diff --git a/app/proxyman/command/command.proto b/app/proxyman/command/command.proto
+index 71f8f0dcf0e9ae83204550aa9e02eba8384cb6b0..7a34c774d0ff17f3d7746be89f529593bfe76d4d 100644
+--- a/app/proxyman/command/command.proto
++++ b/app/proxyman/command/command.proto
+@@ -18,6 +18,12 @@ message RemoveUserOperation {
+   string email = 1;
+ }
+ 
++message RemoveUserAndDrainOperation {
++  string email = 1;
++  string fingerprint = 2;
++  string wire_fingerprint = 3;
++}
++
+ message AddInboundRequest {
+   core.InboundHandlerConfig inbound = 1;
+ }
+diff --git a/app/proxyman/command/drain_test.go b/app/proxyman/command/drain_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..61bdf14dc5155e61cab4726332a6ae61c3bd3f02
+--- /dev/null
++++ b/app/proxyman/command/drain_test.go
+@@ -0,0 +1,29 @@
++package command
++
++import (
++	"context"
++	"testing"
++
++	"github.com/xtls/xray-core/common/serial"
++)
++
++func TestDrainOperationHasDistinctWireIdentity(t *testing.T) {
++	old := serial.ToTypedMessage(&RemoveUserOperation{Email: "user"})
++	operation := serial.ToTypedMessage(&RemoveUserAndDrainOperation{Email: "user", Fingerprint: "expected", WireFingerprint: "wire"})
++	if operation.Type == old.Type {
++		t.Fatal("old servers would decode drain as a plain remove")
++	}
++	decoded, err := operation.GetInstance()
++	if err != nil {
++		t.Fatal(err)
++	}
++	v, ok := decoded.(*RemoveUserAndDrainOperation)
++	if !ok || v.Email != "user" || v.Fingerprint != "expected" || v.WireFingerprint != "wire" {
++		t.Fatal("operation did not preserve complete selector")
++	}
++	server := new(handlerServer)
++	_, err = server.AlterInbound(context.Background(), &AlterInboundRequest{Operation: &serial.TypedMessage{Type: operation.Type + ".missing", Value: operation.Value}})
++	if err == nil {
++		t.Fatal("unknown operation returned a success acknowledgment")
++	}
++}
+diff --git a/common/buf/io.go b/common/buf/io.go
+index 4f0e64f99a245a267e584b91c000db8309872bc5..f1e63f871c5c2ce894eab1db8195625a5fc770f7 100644
+--- a/common/buf/io.go
++++ b/common/buf/io.go
+@@ -8,6 +8,7 @@ import (
+ 	"syscall"
+ 	"time"
+ 
++	activity "github.com/xtls/xray-core/common/ctx"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/features/stats"
+ 	"github.com/xtls/xray-core/transport/internet/stat"
+@@ -29,6 +30,7 @@ type TimeoutReader interface {
+ }
+ 
+ type TimeoutWrapperReader struct {
++	Activity *activity.Activity
+ 	Reader
+ 	stats.Counter
+ 	mb   MultiBuffer
+@@ -55,10 +57,13 @@ func (r *TimeoutWrapperReader) ReadMultiBuffer() (MultiBuffer, error) {
+ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (MultiBuffer, error) {
+ 	if r.done == nil {
+ 		r.done = make(chan struct{})
+-		go func() {
++		if !r.Activity.Go(func() {
+ 			r.mb, r.err = r.Reader.ReadMultiBuffer()
+ 			close(r.done)
+-		}()
++		}) {
++			r.done = nil
++			return nil, io.ErrClosedPipe
++		}
+ 	}
+ 	timeout := make(chan struct{})
+ 	go func() {
+diff --git a/common/ctx/activity.go b/common/ctx/activity.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a30bfe2351e9d3be75af45c38cb09ac00d0d1c0
+--- /dev/null
++++ b/common/ctx/activity.go
+@@ -0,0 +1,60 @@
++package ctx
++
++import (
++	"context"
++	"sync/atomic"
++)
++
++type activityKey struct{}
++
++// Activity accounts for the asynchronous work owned by one logical inbound flow.
++// Each new worker acquires its reference while its caller is still running.
++type Activity struct {
++	Revoked context.Context
++	refs    atomic.Int64
++	finish  func()
++}
++
++func WithActivity(parent, revoked context.Context, finish func()) (context.Context, *Activity) {
++	a := &Activity{Revoked: revoked, finish: finish}
++	a.refs.Store(1)
++	return context.WithValue(parent, activityKey{}, a), a
++}
++
++func ActivityFromContext(ctx context.Context) *Activity {
++	a, _ := ctx.Value(activityKey{}).(*Activity)
++	return a
++}
++
++func (a *Activity) Release() {
++	if a.refs.Add(-1) == 0 {
++		a.finish()
++	}
++}
++
++func (a *Activity) Go(f func()) bool {
++	if a == nil {
++		go f()
++		return true
++	}
++	if !a.acquire() {
++		return false
++	}
++	go func() {
++		defer a.Release()
++		f()
++	}()
++	return true
++}
++
++func (a *Activity) acquire() bool {
++	for {
++		n := a.refs.Load()
++		if n == 0 {
++			return false
++		}
++		if a.refs.CompareAndSwap(n, n+1) {
++			return true
++		}
++	}
++}
+diff --git a/common/mux/client.go b/common/mux/client.go
+index ab729ef71bd688b5488f8706c9b7b1746d6cd8b5..50407fc0681ed2c78bb4775d66f155fade4b4686 100644
+--- a/common/mux/client.go
++++ b/common/mux/client.go
+@@ -9,6 +9,7 @@ import (
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
++	activity "github.com/xtls/xray-core/common/ctx"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/protocol"
+@@ -319,10 +320,14 @@ func (m *ClientWorker) Dispatch(ctx context.Context, link *transport.Link) bool
+ 	if s == nil {
+ 		return false
+ 	}
+-	go fetchInput(ctx, s, m.link.Writer)
+-	if _, ok := link.Reader.(*pipe.Reader); !ok {
++	a := activity.ActivityFromContext(ctx)
++	a.Go(func() { fetchInput(ctx, s, m.link.Writer) })
++	if _, ok := link.Reader.(*pipe.Reader); !ok || a != nil {
+ 		select {
+ 		case <-ctx.Done():
++			if a != nil {
++				s.Close(false)
++			}
+ 		case <-s.done.Wait():
+ 		}
+ 	}
+diff --git a/common/mux/server.go b/common/mux/server.go
+index 8dd48a1313dbd7a26442980c31bcb697c73fd42d..f2613acdeb312a80aaf8f6e65490630f1cee9876 100644
+--- a/common/mux/server.go
++++ b/common/mux/server.go
+@@ -7,6 +7,7 @@ import (
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
++	activity "github.com/xtls/xray-core/common/ctx"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+@@ -103,14 +104,28 @@ func NewServerWorker(ctx context.Context, d routing.Dispatcher, link *transport.
+ 	if inbound := session.InboundFromContext(ctx); inbound != nil {
+ 		inbound.CanSpliceCopy = 3
+ 	}
+-	go worker.run(ctx)
+-	go worker.monitor()
++	a := activity.ActivityFromContext(ctx)
++	a.Go(func() { worker.run(ctx) })
++	a.Go(worker.monitor)
+ 	return worker, nil
+ }
+ 
++type detachableReader struct {
++	reader *pipe.Reader
++	stop   <-chan struct{}
++}
++
++func (r detachableReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	return r.reader.ReadMultiBufferUntil(r.stop)
++}
++
+ func handle(ctx context.Context, s *Session, output buf.Writer) {
+ 	writer := NewResponseWriter(s.ID, output, s.transferType)
+-	if err := buf.Copy(s.input, writer); err != nil {
++	input := s.input
++	if s.detach != nil {
++		input = detachableReader{s.input.(*pipe.Reader), s.detach}
++	}
++	if err := buf.Copy(input, writer); err != nil {
+ 		errors.LogInfoInner(ctx, err, "session ", s.ID, " ends.")
+ 		writer.hasError = true
+ 	}
+@@ -197,11 +212,15 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
+ 		if err != nil {
+ 			return err
+ 		}
++		key := xudpKey{id: meta.GlobalID}
++		if activity.ActivityFromContext(ctx) != nil {
++			key.user = session.InboundFromContext(ctx).User
++		}
+ 		XUDPManager.Lock()
+-		x := XUDPManager.Map[meta.GlobalID]
++		x := XUDPManager.Map[key]
+ 		if x == nil {
+ 			x = &XUDP{GlobalID: meta.GlobalID}
+-			XUDPManager.Map[meta.GlobalID] = x
++			XUDPManager.Map[key] = x
+ 			XUDPManager.Unlock()
+ 		} else {
+ 			if x.Status == Initializing { // nearly impossible
+@@ -232,7 +251,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
+ 			link, err := w.dispatcher.Dispatch(ctx, meta.Target)
+ 			if err != nil {
+ 				XUDPManager.Lock()
+-				delete(XUDPManager.Map, x.GlobalID)
++				delete(XUDPManager.Map, key)
+ 				XUDPManager.Unlock()
+ 				err = errors.New("XUDP new ", meta.GlobalID).Base(errors.New("failed to dispatch request to ", meta.Target).Base(err))
+ 				return err // it will break the whole Mux connection
+@@ -252,12 +271,30 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
+ 			transferType: protocol.TransferTypePacket,
+ 			XUDP:         x,
+ 		}
+-		x.Status = Active
+-		if !w.sessionManager.Add(x.Mux) {
+-			x.Mux.Close(false)
++		current := x.Mux
++		if key.user != nil {
++			current.detach = make(chan struct{})
++		}
++		added := w.sessionManager.Add(current)
++		if !added {
++			current.Close(false)
++		}
++		// Publish only after the carrier owns the new session. Its monitor may
++		// have closed the session concurrently with this initialization.
++		w.sessionManager.RLock()
++		XUDPManager.Lock()
++		if current.closed {
++			x.Status = Expiring
++			x.Expire = time.Now().Add(time.Minute)
++		} else {
++			x.Status = Active
++		}
++		XUDPManager.Unlock()
++		w.sessionManager.RUnlock()
++		if !added {
+ 			return errors.New("failed to add new session")
+ 		}
+-		go handle(ctx, x.Mux, w.link.Writer)
++		activity.ActivityFromContext(ctx).Go(func() { handle(ctx, current, w.link.Writer) })
+ 		return nil
+ 	}
+ 
+@@ -282,7 +319,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
+ 		s.Close(false)
+ 		return errors.New("failed to add new session")
+ 	}
+-	go handle(ctx, s, w.link.Writer)
++	activity.ActivityFromContext(ctx).Go(func() { handle(ctx, s, w.link.Writer) })
+ 	if !meta.Option.Has(OptionData) {
+ 		return nil
+ 	}
+diff --git a/common/mux/session.go b/common/mux/session.go
+index 53bc53569f253438b29be37aa708bf7368f0d0a3..4eae22c5005cc250e1ec824872d7c6821abbd952 100644
+--- a/common/mux/session.go
++++ b/common/mux/session.go
+@@ -165,6 +165,7 @@ type Session struct {
+ 	closed       bool
+ 	done         *done.Instance
+ 	XUDP         *XUDP
++	detach       chan struct{}
+ }
+ 
+ // Close closes all resources associated with this session.
+@@ -187,12 +188,16 @@ func (s *Session) Close(locked bool) error {
+ 	} else {
+ 		// Stop existing handle(), then trigger writer.Close().
+ 		// Note that s.output may be dispatcher.SizeStatWriter.
+-		s.input.(*pipe.Reader).ReturnAnError(io.EOF)
+-		runtime.Gosched()
+-		// If the error set by ReturnAnError still exists, clear it.
+-		s.input.(*pipe.Reader).Recover()
++		if s.detach != nil {
++			close(s.detach)
++		} else {
++			s.input.(*pipe.Reader).ReturnAnError(io.EOF)
++			runtime.Gosched()
++			// If the error set by ReturnAnError still exists, clear it.
++			s.input.(*pipe.Reader).Recover()
++		}
+ 		XUDPManager.Lock()
+-		if s.XUDP.Status == Active {
++		if s.XUDP.Status == Active && s.XUDP.Mux == s {
+ 			s.XUDP.Expire = time.Now().Add(time.Minute)
+ 			s.XUDP.Status = Expiring
+ 			errors.LogDebug(context.Background(), "XUDP put ", s.XUDP.GlobalID)
+@@ -217,6 +222,23 @@ const (
+ 	Expiring     = 2
+ )
+ 
++// A drain-enabled inbound's authenticated MemoryUser is private to its handler
++// and credential incarnation. Other protocols retain the global key.
++type xudpKey struct {
++	id   [8]byte
++	user *protocol.MemoryUser
++}
++
++func ForgetUserXUDP(user *protocol.MemoryUser) {
++	XUDPManager.Lock()
++	defer XUDPManager.Unlock()
++	for key := range XUDPManager.Map {
++		if key.user == user && XUDPManager.Map[key].Status == Expiring {
++			delete(XUDPManager.Map, key)
++		}
++	}
++}
++
+ type XUDP struct {
+ 	GlobalID [8]byte
+ 	Status   uint64
+@@ -231,11 +253,11 @@ func (x *XUDP) Interrupt() {
+ 
+ var XUDPManager struct {
+ 	sync.Mutex
+-	Map map[[8]byte]*XUDP
++	Map map[xudpKey]*XUDP
+ }
+ 
+ func init() {
+-	XUDPManager.Map = make(map[[8]byte]*XUDP)
++	XUDPManager.Map = make(map[xudpKey]*XUDP)
+ 	go func() {
+ 		for {
+ 			time.Sleep(time.Minute)
+diff --git a/common/task/task.go b/common/task/task.go
+index eeba1dcd71f9e7a2fcde5ebdb74ed74a2f779f5c..05abb16d241513194a908e17313a5f333da7ad01 100644
+--- a/common/task/task.go
++++ b/common/task/task.go
+@@ -3,6 +3,7 @@ package task
+ import (
+ 	"context"
+ 
++	activity "github.com/xtls/xray-core/common/ctx"
+ 	"github.com/xtls/xray-core/common/signal/semaphore"
+ )
+ 
+@@ -24,8 +25,8 @@ func Run(ctx context.Context, tasks ...func() error) error {
+ 
+ 	for _, task := range tasks {
+ 		<-s.Wait()
+-		go func(f func() error) {
+-			err := f()
++		if !activity.ActivityFromContext(ctx).Go(func() {
++			err := task()
+ 			if err == nil {
+ 				s.Signal()
+ 				return
+@@ -35,7 +36,9 @@ func Run(ctx context.Context, tasks ...func() error) error {
+ 			case done <- err:
+ 			default:
+ 			}
+-		}(task)
++		}) {
++			return context.Canceled
++		}
+ 	}
+ 
+ 	/*
+diff --git a/main/commands/all/api/api.go b/main/commands/all/api/api.go
+index 85d7aa9f46c728d3dc38b6f1dcf38642fc270b6f..55620085f479bf433d1775ad4c5e282681c1089f 100644
+--- a/main/commands/all/api/api.go
++++ b/main/commands/all/api/api.go
+@@ -25,6 +25,7 @@ var CmdAPI = &base.Command{
+ 		cmdListOutbounds,
+ 		cmdAddInboundUsers,
+ 		cmdRemoveInboundUsers,
++		cmdDrainInboundUser,
+ 		cmdInboundUser,
+ 		cmdInboundUserCount,
+ 		cmdAddRules,
+diff --git a/main/commands/all/api/inbound_user_drain.go b/main/commands/all/api/inbound_user_drain.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..957926dd040e0485784f3a530436d13b2c53827c
+--- /dev/null
++++ b/main/commands/all/api/inbound_user_drain.go
+@@ -0,0 +1,43 @@
++package api
++
++import (
++	"encoding/json"
++	"os"
++
++	"github.com/xtls/xray-core/app/proxyman/command"
++	"github.com/xtls/xray-core/common/serial"
++	"github.com/xtls/xray-core/main/commands/base"
++)
++
++var cmdDrainInboundUser = &base.Command{
++	CustomFlags: true,
++	UsageLine:   "{{.Exec}} api drainuser [-server=127.0.0.1:8080] [-timeout=3] -tag=tag -email=email -fingerprint=sha256 -wire-fingerprint=sha256",
++	Short:       "Remove a VLESS credential and wait for its active flows to finish",
++	Run:         executeDrainUser,
++}
++
++func executeDrainUser(cmd *base.Command, args []string) {
++	setSharedFlags(cmd)
++	tag := cmd.Flag.String("tag", "", "inbound tag")
++	op := new(command.RemoveUserAndDrainOperation)
++	cmd.Flag.StringVar(&op.Email, "email", "", "user email")
++	cmd.Flag.StringVar(&op.Fingerprint, "fingerprint", "", "lowercase SHA256 of canonical UUID")
++	cmd.Flag.StringVar(&op.WireFingerprint, "wire-fingerprint", "", "lowercase SHA256 of canonical route-normalized UUID")
++	if err := cmd.Flag.Parse(args); err != nil || cmd.Flag.NArg() != 0 || *tag == "" || op.Email == "" || op.Fingerprint == "" || op.WireFingerprint == "" {
++		base.Fatalf("expected -tag, -email, -fingerprint and -wire-fingerprint")
++	}
++	conn, ctx, close := dialAPIServer()
++	defer close()
++	_, err := command.NewHandlerServiceClient(conn).AlterInbound(ctx, &command.AlterInboundRequest{Tag: *tag, Operation: serial.ToTypedMessage(op)})
++	if err != nil {
++		base.Fatalf("drain failed: %s", err)
++	}
++	if err = json.NewEncoder(os.Stdout).Encode(struct {
++		Drained         bool   `json:"drained"`
++		Email           string `json:"email"`
++		Fingerprint     string `json:"fingerprint"`
++		WireFingerprint string `json:"wire_fingerprint"`
++	}{true, op.Email, op.Fingerprint, op.WireFingerprint}); err != nil {
++		base.Fatalf("writing acknowledgment: %s", err)
++	}
++}
+diff --git a/proxy/blackhole/blackhole.go b/proxy/blackhole/blackhole.go
+index ee0ee7b08b2d1691c4da4331d062412a12b5c5e6..f3e46f0d23843091071a71a6ccb3d2e821b7be5d 100644
+--- a/proxy/blackhole/blackhole.go
++++ b/proxy/blackhole/blackhole.go
+@@ -9,6 +9,7 @@ import (
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
++	activity "github.com/xtls/xray-core/common/ctx"
+ 	"github.com/xtls/xray-core/common/dice"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
+@@ -75,7 +76,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
+ 		timer := signal.CancelAfterInactivity(ctx, func() {
+ 			cancel()
+ 		}, time.Duration(30+dice.Roll(61))*time.Second)
+-		go buf.Copy(link.Reader, buf.Discard, buf.UpdateActivity(timer))
++		activity.ActivityFromContext(ctx).Go(func() { buf.Copy(link.Reader, buf.Discard, buf.UpdateActivity(timer)) })
+ 		<-ctx.Done()
+ 	}
+ 	return nil
+diff --git a/proxy/freedom/freedom.go b/proxy/freedom/freedom.go
+index 6215647a2d89a1e32149d722c422563b030d08f6..25ddaa2c948544020a0b07633e69859660a5047e 100644
+--- a/proxy/freedom/freedom.go
++++ b/proxy/freedom/freedom.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/common/crypto"
++	activity "github.com/xtls/xray-core/common/ctx"
+ 	"github.com/xtls/xray-core/common/dice"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/geodata"
+@@ -253,10 +254,12 @@ func (h *Handler) blackhole(ctx context.Context, input buf.Reader, output buf.Wr
+ 	rule.log(ctx, "target blocked by a finalrule: ", *dest, ", blackholing connection for ", delay)
+ 	defer common.Close(output)
+ 	done := make(chan struct{})
+-	go func() { // a DispatchLink inbound's reader ignores Interrupt, so don't wait for this copy
++	if !activity.ActivityFromContext(ctx).Go(func() {
+ 		_ = buf.Copy(input, buf.Discard)
+ 		close(done)
+-	}()
++	}) {
++		return context.Canceled
++	}
+ 	select {
+ 	case <-done:
+ 	case <-time.After(delay):
+diff --git a/proxy/vless/inbound/drain.go b/proxy/vless/inbound/drain.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..69471cde2a9a3172f8b51d7d283de5c66f3c8180
+--- /dev/null
++++ b/proxy/vless/inbound/drain.go
+@@ -0,0 +1,199 @@
++package inbound
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"net"
++	"strings"
++
++	activity "github.com/xtls/xray-core/common/ctx"
++	"github.com/xtls/xray-core/common/mux"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/proxy/vless"
++)
++
++type credential struct {
++	email  string
++	digest [sha256.Size]byte
++}
++
++func credentialOf(user *protocol.MemoryUser) credential {
++	id := user.Account.(*vless.MemoryAccount).ID.String()
++	return credential{strings.ToLower(user.Email), sha256.Sum256([]byte(id))}
++}
++
++type credentialRecord struct {
++	wire    [sha256.Size]byte
++	retired bool
++}
++
++func userWire(u *protocol.MemoryUser) [sha256.Size]byte {
++	return vless.WireFingerprint(u.Account.(*vless.MemoryAccount).ID.UUID())
++}
++
++func (h *Handler) remember(key credential, record credentialRecord) {
++	if h.history == nil {
++		h.history = make(map[credential]credentialRecord)
++	}
++	h.history[key] = record
++}
++
++type activeFlow struct {
++	abort    func()
++	done     chan struct{}
++	stopping bool
++	user     *protocol.MemoryUser
++}
++
++func (h *Handler) admit(ctx context.Context, u *protocol.MemoryUser, conn net.Conn) (context.Context, func(), error) {
++	h.usersMu.Lock()
++	defer h.usersMu.Unlock()
++	if h.validator.Get(u.Account.(*vless.MemoryAccount).ID.UUID()) != u {
++		return nil, nil, errors.New("credential removed during handshake")
++	}
++	if u.Email == "" {
++		return ctx, func() {}, nil
++	}
++	key := credentialOf(u)
++	bucket := h.active[key]
++	if bucket == nil {
++		bucket = make(map[*activeFlow]struct{})
++		if h.active == nil {
++			h.active = make(map[credential]map[*activeFlow]struct{})
++		}
++		h.active[key] = bucket
++	}
++	ctx, cancel := context.WithCancel(ctx)
++	revoked, revoke := context.WithCancel(context.Background())
++	f := &activeFlow{done: make(chan struct{}), user: u}
++	handlersDone := make(chan struct{})
++	// Both the final worker and the aborting goroutine can finish last.
++	// Keep the flow discoverable by retries until both have finished.
++	removeLocked := func() {
++		delete(bucket, f)
++		if len(bucket) == 0 {
++			delete(h.active, key)
++		}
++		close(f.done)
++	}
++	f.abort = func() {
++		revoke()
++		cancel()
++		conn.Close()
++		<-handlersDone
++		mux.ForgetUserXUDP(u)
++		h.usersMu.Lock()
++		removeLocked()
++		h.usersMu.Unlock()
++	}
++	bucket[f] = struct{}{}
++	ctx, a := activity.WithActivity(ctx, revoked, func() {
++		cancel()
++		revoke()
++		h.usersMu.Lock()
++		close(handlersDone)
++		if !f.stopping {
++			removeLocked()
++		}
++		h.usersMu.Unlock()
++	})
++	return ctx, a.Release, nil
++}
++
++// RemoveUserAndDrain fences new logical sessions, interrupts the old credential's
++// active streams and waits for their handlers and descendant workers.
++func (h *Handler) RemoveUserAndDrain(ctx context.Context, email, fingerprint, wireFingerprint string) error {
++	if email == "" {
++		return errors.New("empty credential email")
++	}
++	full, err := parseDigest(fingerprint)
++	if err != nil {
++		return err
++	}
++	wire, err := parseDigest(wireFingerprint)
++	if err != nil {
++		return err
++	}
++	flows, err := h.startDrain(credential{strings.ToLower(email), full}, wire)
++	if err != nil {
++		return err
++	}
++	for _, f := range flows {
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-f.done:
++		}
++	}
++	return nil
++}
++
++func parseDigest(s string) ([sha256.Size]byte, error) {
++	var d [sha256.Size]byte
++	if len(s) == 2*len(d) && strings.ToLower(s) == s {
++		if _, err := hex.Decode(d[:], []byte(s)); err == nil {
++			return d, nil
++		}
++	}
++	return d, errors.New("expected lowercase SHA256 digest")
++}
++
++func (h *Handler) startDrain(key credential, wire [sha256.Size]byte) ([]*activeFlow, error) {
++	h.usersMu.Lock()
++	defer h.usersMu.Unlock()
++	if old, ok := h.history[key]; ok && old.wire != wire {
++		return nil, errors.New("wire fingerprint mismatch")
++	}
++	index, ok := h.validator.(interface {
++		FindWireFingerprint([sha256.Size]byte) *protocol.MemoryUser
++	})
++	if !ok {
++		return nil, errors.New("validator does not support credential drain")
++	}
++	if u := index.FindWireFingerprint(wire); u != nil && credentialOf(u) != key {
++		return nil, errors.New("wire identity belongs to another admitted credential")
++	}
++	for activeKey, bucket := range h.active {
++		for f := range bucket {
++			if activeKey != key && userWire(f.user) == wire {
++				return nil, errors.New("wire identity belongs to another active credential")
++			}
++			if activeKey == key {
++				if userWire(f.user) != wire {
++					return nil, errors.New("wire fingerprint mismatch")
++				}
++				if f.user.Account.(*vless.MemoryAccount).Reverse != nil {
++					return nil, errors.New("reverse credential drain is unsupported")
++				}
++			}
++		}
++	}
++	if u := h.validator.GetByEmail(key.email); u != nil && credentialOf(u) == key {
++		if userWire(u) != wire {
++			return nil, errors.New("wire fingerprint mismatch")
++		}
++		if u.Account.(*vless.MemoryAccount).Reverse != nil {
++			return nil, errors.New("reverse credential drain is unsupported")
++		}
++		if err := h.validator.Del(key.email); err != nil {
++			return nil, err
++		}
++	}
++	// Late AddUser requests must not restore an absent key or any wire-equivalent alias.
++	h.remember(key, credentialRecord{wire: wire, retired: true})
++	if h.retiredWire == nil {
++		h.retiredWire = make(map[[sha256.Size]byte]struct{})
++	}
++	h.retiredWire[wire] = struct{}{}
++	flows := make([]*activeFlow, 0, len(h.active[key]))
++	for f := range h.active[key] {
++		if !f.stopping {
++			f.stopping = true
++			go f.abort()
++		}
++		flows = append(flows, f)
++	}
++	return flows, nil
++}
+diff --git a/proxy/vless/inbound/drain.md b/proxy/vless/inbound/drain.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..311669121369a1c381e16632f90c4f41153cfc23
+--- /dev/null
++++ b/proxy/vless/inbound/drain.md
+@@ -0,0 +1,34 @@
++# Credential drain
++
++`HandlerService.AlterInbound` accepts a distinct
++`xray.app.proxyman.command.RemoveUserAndDrainOperation` for VLESS forward
++credentials. The CLI exposes the operation as:
++
++```text
++xray api drainuser -server=ADDRESS -timeout=SECONDS -tag=INBOUND -email=USER -fingerprint=FULL_SHA256 -wire-fingerprint=WIRE_SHA256
++```
++
++The selector contains an email and two lowercase SHA256 digests. The full digest
++hashes the lowercase canonical UUID string. For the wire digest, zero UUID bytes
++6 and 7 (the VLESS routing bytes) before hashing its lowercase canonical string.
++Keep both digests when adding a credential.
++
++A successful RPC, reported by the CLI as `drained: true`, fences admission for
++the selected credential, interrupts its active flows and waits for their handlers
++and tracked copying workers to finish. This includes direct TCP/UDP, mux and
++detached XUDP work. Other credentials and a replacement with the same email and
++a different wire identity remain active. Plain user removal keeps its existing
++behavior: established flows can continue.
++
++Drain retires the selected identity and wire-equivalent aliases for the lifetime
++of that inbound handler, including when the credential was already absent.
++Retries after a timeout or lost acknowledgment are safe. A caller must maintain
++desired state across handler reconstruction and process restarts. Reverse
++credentials are unsupported. An unknown selector whose wire identity belongs to
++another admitted or active credential fails without changing admission. If both
++digests are unknown, the caller is responsible for supplying a matching pair.
++
++Ownership follows work dispatched directly from the authenticated VLESS inbound;
++it does not propagate through another VLESS connection or a local forwarding
++chain. Drain waits for server-side completion; bytes already accepted by a peer
++or the operating system may still arrive afterward.
+diff --git a/proxy/vless/inbound/drain_test.go b/proxy/vless/inbound/drain_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..da0aa082dd38b232116ffdb8f9a66b44dfefb2dc
+--- /dev/null
++++ b/proxy/vless/inbound/drain_test.go
+@@ -0,0 +1,340 @@
++package inbound
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"fmt"
++	"io"
++	stdnet "net"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/app/policy"
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/common/task"
++	"github.com/xtls/xray-core/common/uuid"
++	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/proxy/vless"
++	"github.com/xtls/xray-core/proxy/vless/encoding"
++	"github.com/xtls/xray-core/transport"
++)
++
++type drainer interface {
++	RemoveUserAndDrain(context.Context, string, string, string) error
++}
++
++func testWireFP(u *protocol.MemoryUser) string {
++	id := u.Account.(*vless.MemoryAccount).ID.UUID()
++	id[6], id[7] = 0, 0
++	return fmt.Sprintf("%x", sha256.Sum256([]byte(id.String())))
++}
++
++func addTestUser(t *testing.T, h *Handler, email string) (*protocol.MemoryUser, string) {
++	t.Helper()
++	id := uuid.New()
++	user := &protocol.MemoryUser{Email: email, Account: &vless.MemoryAccount{ID: protocol.NewID(id)}}
++	if err := h.AddUser(t.Context(), user); err != nil {
++		t.Fatal(err)
++	}
++	return user, fmt.Sprintf("%x", sha256.Sum256([]byte(id.String())))
++}
++
++type echoDispatch struct {
++	routing.Dispatcher
++	entered chan struct{}
++	exited  chan struct{}
++	release chan struct{}
++}
++
++func (d echoDispatch) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
++	close(d.entered)
++	defer close(d.exited)
++	err := buf.Copy(link.Reader, link.Writer)
++	if d.release != nil {
++		<-d.release
++	}
++	return err
++}
++
++func startTestFlow(t *testing.T, h *Handler, user *protocol.MemoryUser, gate chan struct{}) (stdnet.Conn, echoDispatch, <-chan error) {
++	t.Helper()
++	client, server := stdnet.Pipe()
++	t.Cleanup(func() { client.Close(); server.Close() })
++	client.SetDeadline(time.Now().Add(5 * time.Second))
++	d := echoDispatch{entered: make(chan struct{}), exited: make(chan struct{}), release: gate}
++	done := make(chan error, 1)
++	go func() {
++		defer server.Close()
++		ctx := session.ContextWithInbound(t.Context(), &session.Inbound{})
++		done <- h.Process(ctx, net.Network_TCP, server, d)
++	}()
++	err := encoding.EncodeRequestHeader(client, &protocol.RequestHeader{
++		User: user, Command: protocol.RequestCommandTCP, Address: net.LocalHostIP, Port: 1234,
++	}, &encoding.Addons{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return client, d, done
++}
++
++func waitSignal(t *testing.T, ch <-chan struct{}) {
++	t.Helper()
++	select {
++	case <-ch:
++	case <-time.After(4 * time.Second):
++		t.Fatal("flow did not reach expected state")
++	}
++}
++
++func nonce(t *testing.T, c stdnet.Conn, testByte byte, first bool) {
++	t.Helper()
++	if _, err := c.Write([]byte{testByte}); err != nil {
++		t.Fatal(err)
++	}
++	if first {
++		var header [2]byte
++		if _, err := io.ReadFull(c, header[:]); err != nil || header != [2]byte{} {
++			t.Fatal("invalid response header", err)
++		}
++	}
++	var data [1]byte
++	if _, err := io.ReadFull(c, data[:]); err != nil || data[0] != testByte {
++		t.Fatal("echo failed", err)
++	}
++}
++
++func TestDrainWaitsForTargetAndKeepsReplacementAndOtherFlow(t *testing.T) {
++	h := &Handler{validator: &vless.MemoryValidator{}, policyManager: &policy.Instance{}}
++	operation, ok := any(h).(drainer)
++	if !ok {
++		t.Fatal("VLESS handler does not implement credential drain")
++	}
++	old, fingerprint := addTestUser(t, h, "Target")
++	other, _ := addTestUser(t, h, "Other")
++	gate := make(chan struct{})
++	openGate := sync.OnceFunc(func() { close(gate) })
++	t.Cleanup(openGate)
++	oldClient, oldDispatch, _ := startTestFlow(t, h, old, gate)
++	otherClient, otherDispatch, _ := startTestFlow(t, h, other, nil)
++	waitSignal(t, oldDispatch.entered)
++	waitSignal(t, otherDispatch.entered)
++	nonce(t, oldClient, 1, true)
++	nonce(t, otherClient, 2, true)
++	if err := h.RemoveUser(t.Context(), "Target"); err != nil {
++		t.Fatal(err)
++	}
++	nonce(t, oldClient, 3, false)
++	replacement, _ := addTestUser(t, h, "TARGET")
++	newClient, newDispatch, _ := startTestFlow(t, h, replacement, nil)
++	waitSignal(t, newDispatch.entered)
++	nonce(t, newClient, 4, true)
++	timed, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
++	defer cancel()
++	if err := operation.RemoveUserAndDrain(timed, "target", fingerprint, testWireFP(old)); err != context.DeadlineExceeded {
++		t.Fatalf("drain before handler exit returned %v", err)
++	}
++	if _, err := oldClient.Write([]byte{5}); err == nil {
++		t.Fatal("old flow survived drain")
++	}
++	openGate()
++	ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
++	defer stop()
++	for range 2 {
++		if err := operation.RemoveUserAndDrain(ctx, "target", fingerprint, testWireFP(old)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	select {
++	case <-oldDispatch.exited:
++	default:
++		t.Fatal("drain acknowledged before dispatch returned")
++	}
++	nonce(t, newClient, 6, false)
++	nonce(t, otherClient, 7, false)
++	_, _, refused := startTestFlow(t, h, old, nil)
++	if err := <-refused; err == nil {
++		t.Fatal("revoked UUID admitted")
++	}
++}
++
++func TestDrainFencesAuthenticatedBeforeRegistration(t *testing.T) {
++	v := &observedValidator{seen: make(chan struct{})}
++	h := &Handler{validator: v, policyManager: &policy.Instance{}}
++	operation, ok := any(h).(drainer)
++	if !ok {
++		t.Fatal("VLESS handler does not implement credential drain")
++	}
++	user, fingerprint := addTestUser(t, h, "same")
++	client, server := stdnet.Pipe()
++	defer client.Close()
++	defer server.Close()
++	client.SetDeadline(time.Now().Add(4 * time.Second))
++	d := echoDispatch{entered: make(chan struct{}), exited: make(chan struct{})}
++	done := make(chan error, 1)
++	go func() {
++		done <- h.Process(session.ContextWithInbound(t.Context(), &session.Inbound{}), net.Network_TCP, server, d)
++	}()
++	var hdr bytes.Buffer
++	err := encoding.EncodeRequestHeader(&hdr, &protocol.RequestHeader{User: user, Command: protocol.RequestCommandTCP, Address: net.LocalHostIP, Port: 1234}, &encoding.Addons{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err = client.Write(hdr.Next(17)); err != nil {
++		t.Fatal(err)
++	}
++	waitSignal(t, v.seen)
++	if err := operation.RemoveUserAndDrain(t.Context(), "same", fingerprint, testWireFP(user)); err != nil {
++		t.Fatal(err)
++	}
++	addTestUser(t, h, "same")
++	if _, err = client.Write(hdr.Bytes()); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("old authenticated pointer admitted")
++		}
++	case <-d.entered:
++		t.Fatal("old authenticated pointer dispatched after revocation")
++	case <-time.After(3 * time.Second):
++		t.Fatal("stale handshake did not finish")
++	}
++}
++
++type observedValidator struct {
++	vless.MemoryValidator
++	seen chan struct{}
++	once sync.Once
++}
++
++func (v *observedValidator) Get(id uuid.UUID) *protocol.MemoryUser {
++	u := v.MemoryValidator.Get(id)
++	v.once.Do(func() { close(v.seen) })
++	return u
++}
++
++func TestDrainPermanentlyRejectsDelayedAddEvenWhenInitiallyAbsent(t *testing.T) {
++	h := &Handler{validator: &vless.MemoryValidator{}}
++	old, fp := addTestUser(t, h, "Retired")
++	if err := h.RemoveUser(t.Context(), old.Email); err != nil {
++		t.Fatal(err)
++	}
++	if err := h.RemoveUserAndDrain(t.Context(), "retired", fp, testWireFP(old)); err != nil {
++		t.Fatal(err)
++	}
++	if err := h.AddUser(t.Context(), old); err == nil {
++		t.Fatal("late AddUser resurrected a retired credential")
++	}
++	newer, _ := addTestUser(t, h, "retired")
++	if err := h.RemoveUserAndDrain(t.Context(), old.Email, fp, testWireFP(old)); err != nil {
++		t.Fatal(err)
++	}
++	if h.GetUser(t.Context(), "retired") != newer {
++		t.Fatal("stale retry removed replacement")
++	}
++}
++
++func TestDrainRejectsInvalidFingerprintWithoutChangingAdmission(t *testing.T) {
++	h := &Handler{validator: &vless.MemoryValidator{}}
++	user, fp := addTestUser(t, h, "Target")
++	for _, invalid := range []string{"", fp + "00", strings.ToUpper(fp), strings.Repeat("z", 64)} {
++		if err := h.RemoveUserAndDrain(t.Context(), "Target", invalid, testWireFP(user)); err == nil {
++			t.Fatal("invalid selector acknowledged")
++		}
++	}
++	if h.GetUser(t.Context(), user.Email) != user {
++		t.Fatal("malformed selector removed current user")
++	}
++}
++
++type earlyReturningDispatch struct {
++	routing.Dispatcher
++	copierStarted chan struct{}
++	release       chan struct{}
++}
++
++func (d earlyReturningDispatch) DispatchLink(ctx context.Context, _ net.Destination, _ *transport.Link) error {
++	return task.Run(ctx, func() error {
++		close(d.copierStarted)
++		<-d.release
++		return nil
++	}, func() error { return io.ErrClosedPipe })
++}
++
++func TestDrainJoinsCopyAfterParentHandlerReturned(t *testing.T) {
++	h := &Handler{validator: &vless.MemoryValidator{}, policyManager: &policy.Instance{}}
++	u, fp := addTestUser(t, h, "previous")
++	c, s := stdnet.Pipe()
++	defer c.Close()
++	defer s.Close()
++	c.SetDeadline(time.Now().Add(4 * time.Second))
++	d := earlyReturningDispatch{copierStarted: make(chan struct{}), release: make(chan struct{})}
++	release := sync.OnceFunc(func() { close(d.release) })
++	defer release()
++	parentDone := make(chan struct{})
++	go func() {
++		defer close(parentDone)
++		h.Process(session.ContextWithInbound(t.Context(), &session.Inbound{}), net.Network_TCP, s, d)
++	}()
++	if err := encoding.EncodeRequestHeader(c, &protocol.RequestHeader{User: u, Command: protocol.RequestCommandTCP, Address: net.LocalHostIP, Port: 1}, &encoding.Addons{}); err != nil {
++		t.Fatal(err)
++	}
++	waitSignal(t, d.copierStarted)
++	waitSignal(t, parentDone)
++	timed, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
++	defer cancel()
++	if err := h.RemoveUserAndDrain(timed, u.Email, fp, testWireFP(u)); err != context.DeadlineExceeded {
++		t.Fatal("drain acknowledged an active copy worker", err)
++	}
++	release()
++	if err := h.RemoveUserAndDrain(t.Context(), u.Email, fp, testWireFP(u)); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestDrainReverseCredentialIsExplicitlyUnsupported(t *testing.T) {
++	h := &Handler{validator: &vless.MemoryValidator{}}
++	u, fp := addTestUser(t, h, "reverse")
++	u.Account.(*vless.MemoryAccount).Reverse = &vless.Reverse{Tag: "reverse-out"}
++	if err := h.RemoveUserAndDrain(t.Context(), u.Email, fp, testWireFP(u)); err == nil {
++		t.Fatal("reverse drain falsely acknowledged")
++	}
++	if h.GetUser(t.Context(), u.Email) != u {
++		t.Fatal("unsupported operation changed reverse user")
++	}
++}
++
++func TestDrainUnknownWireAliasFailsClosedAndDelayedAliasCannotRevive(t *testing.T) {
++	h := &Handler{validator: &vless.MemoryValidator{}}
++	current, full := addTestUser(t, h, "current")
++	wire := testWireFP(current)
++	id := current.Account.(*vless.MemoryAccount).ID.UUID()
++	id[6] ^= 0x40
++	alias := &protocol.MemoryUser{Email: "renamed", Account: &vless.MemoryAccount{ID: protocol.NewID(id)}}
++	aliasFP := fmt.Sprintf("%x", sha256.Sum256([]byte(id.String())))
++	if err := h.RemoveUserAndDrain(t.Context(), alias.Email, aliasFP, wire); err == nil {
++		t.Fatal("acknowledged unknown alias whose wire identity remains admitted")
++	}
++	if err := h.RemoveUserAndDrain(t.Context(), current.Email, full, strings.Repeat("0", 64)); err == nil {
++		t.Fatal("accepted mismatched wire selector")
++	}
++	if h.GetUser(t.Context(), current.Email) != current {
++		t.Fatal("ambiguous request altered current credential")
++	}
++	if err := h.RemoveUserAndDrain(t.Context(), current.Email, full, wire); err != nil {
++		t.Fatal(err)
++	}
++	if err := h.AddUser(t.Context(), alias); err == nil {
++		t.Fatal("wire-equivalent alias revived retired UUID")
++	}
++	if err := h.RemoveUserAndDrain(t.Context(), current.Email, full, strings.Repeat("1", 64)); err == nil {
++		t.Fatal("retry accepted conflicting wire selector")
++	}
++}
+diff --git a/proxy/vless/inbound/drain_xudp_test.go b/proxy/vless/inbound/drain_xudp_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9947d7ea9b3a7a003d431403c79658e1930a165
+--- /dev/null
++++ b/proxy/vless/inbound/drain_xudp_test.go
+@@ -0,0 +1,323 @@
++package inbound
++
++import (
++	"bytes"
++	"context"
++	"fmt"
++	"io"
++	stdnet "net"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/app/dispatcher"
++	"github.com/xtls/xray-core/app/policy"
++	"github.com/xtls/xray-core/app/proxyman"
++	_ "github.com/xtls/xray-core/app/proxyman/outbound"
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/mux"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/serial"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/proxy/freedom"
++	"github.com/xtls/xray-core/proxy/vless"
++	"github.com/xtls/xray-core/proxy/vless/encoding"
++	"github.com/xtls/xray-core/transport"
++	_ "github.com/xtls/xray-core/transport/internet/tcp"
++	_ "github.com/xtls/xray-core/transport/internet/udp"
++)
++
++type udpFlow struct {
++	conn   stdnet.Conn
++	writer *mux.Writer
++	dest   net.Destination
++	done   <-chan struct{}
++	first  bool
++}
++
++// All flows deliberately use the same XUDP global ID and destination. The
++// server's observed UDP source port identifies the actual outbound association.
++func (f *udpFlow) exchange(t *testing.T, sock *stdnet.UDPConn, value byte) int {
++	t.Helper()
++	payload := buf.FromBytes([]byte{value})
++	payload.UDP = &f.dest
++	if err := f.writer.WriteMultiBuffer(buf.MultiBuffer{payload}); err != nil {
++		t.Fatal(err)
++	}
++	var wire [8]byte
++	sock.SetDeadline(time.Now().Add(4 * time.Second))
++	n, peer, err := sock.ReadFromUDP(wire[:])
++	if err != nil || n != 1 || wire[0] != value {
++		t.Fatal("UDP request", err)
++	}
++	if _, err = sock.WriteToUDP(wire[:n], peer); err != nil {
++		t.Fatal(err)
++	}
++	if f.first {
++		var header [2]byte
++		if _, err := io.ReadFull(f.conn, header[:]); err != nil || header != [2]byte{} {
++			t.Fatal("VLESS response header", err)
++		}
++		f.first = false
++	}
++	var frame mux.FrameMetadata
++	if err := frame.Unmarshal(f.conn, false); err != nil {
++		t.Fatal(err)
++	}
++	packet, err := mux.NewPacketReader(f.conn, &f.dest).ReadMultiBuffer()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer buf.ReleaseMulti(packet)
++	if packet.Len() != 1 || packet[0].Byte(0) != value {
++		t.Fatal("unexpected UDP response")
++	}
++	return peer.Port
++}
++
++func TestDrainDetachedXUDPAndKeepUnrelatedAssociation(t *testing.T) {
++	v, err := core.New(&core.Config{
++		App:      []*serial.TypedMessage{serial.ToTypedMessage(&proxyman.OutboundConfig{}), serial.ToTypedMessage(&dispatcher.Config{})},
++		Outbound: []*core.OutboundHandlerConfig{{ProxySettings: serial.ToTypedMessage(&freedom.Config{FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}}})}},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = v.Start(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { v.Close() })
++	server := mux.NewServer(context.WithValue(t.Context(), core.XrayKey(1), v))
++	sock, err := stdnet.ListenUDP("udp4", &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer sock.Close()
++	dest := net.UDPDestination(net.LocalHostIP, net.Port(sock.LocalAddr().(*stdnet.UDPAddr).Port))
++	h := &Handler{validator: &vless.MemoryValidator{}, policyManager: &policy.Instance{}}
++	old, fp := addTestUser(t, h, "Old")
++	other, _ := addTestUser(t, h, "Other")
++	open := func(user *protocol.MemoryUser) *udpFlow {
++		t.Helper()
++		c, s := stdnet.Pipe()
++		t.Cleanup(func() { c.Close(); s.Close() })
++		c.SetDeadline(time.Now().Add(8 * time.Second))
++		done := make(chan struct{})
++		go func() {
++			defer close(done)
++			defer s.Close()
++			ctx := session.ContextWithInbound(t.Context(), &session.Inbound{})
++			h.Process(ctx, net.Network_TCP, s, server)
++		}()
++		if err := encoding.EncodeRequestHeader(c, &protocol.RequestHeader{Command: protocol.RequestCommandMux, User: user}, &encoding.Addons{}); err != nil {
++			t.Fatal(err)
++		}
++		writer := mux.NewWriter(1, dest, buf.NewWriter(c), protocol.TransferTypePacket, [8]byte{17, 42}, nil)
++		return &udpFlow{c, writer, dest, done, true}
++	}
++	oldFlow := open(old)
++	oldPort := oldFlow.exchange(t, sock, 10)
++	otherFlow := open(other)
++	otherPort := otherFlow.exchange(t, sock, 11)
++	if oldPort == otherPort {
++		t.Fatal("different authenticated users shared the same XUDP association")
++	}
++	oldFlow.conn.Close()
++	waitSignal(t, oldFlow.done)
++	resumed := open(old)
++	if resumed.exchange(t, sock, 12) != oldPort {
++		t.Fatal("live credential lost its detached XUDP association")
++	}
++	resumed.conn.Close()
++	waitSignal(t, resumed.done)
++	deadline, cancel := context.WithTimeout(t.Context(), 3*time.Second)
++	defer cancel()
++	oldAddr := &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1), Port: oldPort}
++	if probe, err := stdnet.ListenUDP("udp4", oldAddr); err == nil {
++		probe.Close()
++		t.Fatal("old UDP association disappeared before drain")
++	}
++	if err := h.RemoveUserAndDrain(deadline, old.Email, fp, testWireFP(old)); err != nil {
++		t.Fatal(err)
++	}
++	reclaimed, err := stdnet.ListenUDP("udp4", oldAddr)
++	if err != nil {
++		t.Fatal("old UDP socket was still bound after drain", err)
++	}
++	defer reclaimed.Close()
++	if otherFlow.exchange(t, sock, 13) != otherPort {
++		t.Fatal("unrelated association changed during drain")
++	}
++	replacement, _ := addTestUser(t, h, "old")
++	next := open(replacement)
++	next.exchange(t, sock, 14)
++	if err := h.RemoveUserAndDrain(deadline, old.Email, fp, testWireFP(old)); err != nil {
++		t.Fatal(err)
++	}
++	next.exchange(t, sock, 15)
++	// Close both authenticated associations and their detached UDP children.
++	for _, u := range []*protocol.MemoryUser{replacement, other} {
++		if err := h.RemoveUserAndDrain(deadline, u.Email, fmt.Sprintf("%x", credentialOf(u).digest), testWireFP(u)); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
++
++func TestDrainDirectUDPAndMuxTCP(t *testing.T) {
++	v, err := core.New(&core.Config{
++		App:      []*serial.TypedMessage{serial.ToTypedMessage(&proxyman.OutboundConfig{}), serial.ToTypedMessage(&dispatcher.Config{})},
++		Outbound: []*core.OutboundHandlerConfig{{ProxySettings: serial.ToTypedMessage(&freedom.Config{FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}}})}},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = v.Start(); err != nil {
++		t.Fatal(err)
++	}
++	defer v.Close()
++	server := mux.NewServer(context.WithValue(t.Context(), core.XrayKey(1), v))
++	udp, err := stdnet.ListenUDP("udp4", &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer udp.Close()
++	tcp, err := stdnet.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer tcp.Close()
++	h := &Handler{validator: &vless.MemoryValidator{}, policyManager: &policy.Instance{}}
++	target, full := addTestUser(t, h, "target")
++	open := func(command protocol.RequestCommand, port int) stdnet.Conn {
++		c, s := stdnet.Pipe()
++		t.Cleanup(func() { c.Close(); s.Close() })
++		c.SetDeadline(time.Now().Add(4 * time.Second))
++		go func() {
++			defer s.Close()
++			h.Process(session.ContextWithInbound(t.Context(), &session.Inbound{}), net.Network_TCP, s, server)
++		}()
++		if err := encoding.EncodeRequestHeader(c, &protocol.RequestHeader{User: target, Command: command, Address: net.LocalHostIP, Port: net.Port(port)}, &encoding.Addons{}); err != nil {
++			t.Fatal(err)
++		}
++		return c
++	}
++	direct := open(protocol.RequestCommandUDP, udp.LocalAddr().(*stdnet.UDPAddr).Port)
++	if _, err = direct.Write([]byte{0, 1, 19}); err != nil {
++		t.Fatal(err)
++	}
++	udp.SetDeadline(time.Now().Add(4 * time.Second))
++	var b [8]byte
++	n, peer, err := udp.ReadFromUDP(b[:])
++	if err != nil || n != 1 || b[0] != 19 {
++		t.Fatal("direct UDP request", err)
++	}
++	if _, err = udp.WriteToUDP(b[:n], peer); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = io.ReadFull(direct, b[:5]); err != nil || !bytes.Equal(b[:5], []byte{0, 0, 0, 1, 19}) {
++		t.Fatal("direct UDP response", err)
++	}
++	multiplex := open(protocol.RequestCommandMux, 0)
++	writer := mux.NewWriter(3, net.TCPDestination(net.LocalHostIP, net.Port(tcp.Addr().(*stdnet.TCPAddr).Port)), buf.NewWriter(multiplex), protocol.TransferTypeStream, [8]byte{}, nil)
++	if err = writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte{37})}); err != nil {
++		t.Fatal(err)
++	}
++	tcp.(*stdnet.TCPListener).SetDeadline(time.Now().Add(4 * time.Second))
++	accepted, err := tcp.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer accepted.Close()
++	accepted.SetDeadline(time.Now().Add(4 * time.Second))
++	if _, err = io.ReadFull(accepted, b[:1]); err != nil || b[0] != 37 {
++		t.Fatal("mux TCP request", err)
++	}
++	if _, err = accepted.Write(b[:1]); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = io.ReadFull(multiplex, b[:2]); err != nil {
++		t.Fatal(err)
++	}
++	var meta mux.FrameMetadata
++	if err = meta.Unmarshal(multiplex, false); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = io.ReadFull(multiplex, b[:3]); err != nil || !bytes.Equal(b[:3], []byte{0, 1, 37}) {
++		t.Fatal("mux TCP response", err)
++	}
++	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
++	defer cancel()
++	if err = h.RemoveUserAndDrain(ctx, target.Email, full, testWireFP(target)); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = accepted.Read(b[:]); err != io.EOF {
++		t.Fatal("mux outbound survived acknowledgment", err)
++	}
++	reclaimed, err := stdnet.ListenUDP("udp4", peer)
++	if err != nil {
++		t.Fatal("direct UDP socket remained bound after acknowledgment", err)
++	}
++	reclaimed.Close()
++}
++
++type initializingXUDP struct {
++	routing.Dispatcher
++	entered chan struct{}
++	release chan struct{}
++}
++
++func (d initializingXUDP) Dispatch(ctx context.Context, _ net.Destination) (*transport.Link, error) {
++	close(d.entered)
++	<-d.release
++	return nil, ctx.Err()
++}
++
++func (d initializingXUDP) DispatchLink(ctx context.Context, _ net.Destination, l *transport.Link) error {
++	worker, err := mux.NewServerWorker(ctx, d, l)
++	if err != nil {
++		return err
++	}
++	select {
++	case <-ctx.Done():
++	case <-worker.WaitClosed():
++	}
++	return nil
++}
++
++func TestDrainWaitsForInitializingXUDP(t *testing.T) {
++	h := &Handler{validator: &vless.MemoryValidator{}, policyManager: &policy.Instance{}}
++	target, full := addTestUser(t, h, "initializing")
++	d := initializingXUDP{entered: make(chan struct{}), release: make(chan struct{})}
++	release := sync.OnceFunc(func() { close(d.release) })
++	defer release()
++	c, s := stdnet.Pipe()
++	defer c.Close()
++	defer s.Close()
++	c.SetDeadline(time.Now().Add(4 * time.Second))
++	go func() { h.Process(session.ContextWithInbound(t.Context(), &session.Inbound{}), net.Network_TCP, s, d) }()
++	if err := encoding.EncodeRequestHeader(c, &protocol.RequestHeader{Command: protocol.RequestCommandMux, User: target}, &encoding.Addons{}); err != nil {
++		t.Fatal(err)
++	}
++	dest := net.UDPDestination(net.LocalHostIP, 1234)
++	w := mux.NewWriter(7, dest, buf.NewWriter(c), protocol.TransferTypePacket, [8]byte{7}, nil)
++	b := buf.FromBytes([]byte{1})
++	b.UDP = &dest
++	if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
++		t.Fatal(err)
++	}
++	waitSignal(t, d.entered)
++	short, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
++	defer cancel()
++	if err := h.RemoveUserAndDrain(short, target.Email, full, testWireFP(target)); err != context.DeadlineExceeded {
++		t.Fatal("drain acknowledged an initializing XUDP child", err)
++	}
++	release()
++	long, cancel := context.WithTimeout(t.Context(), 3*time.Second)
++	defer cancel()
++	if err := h.RemoveUserAndDrain(long, target.Email, full, testWireFP(target)); err != nil {
++		t.Fatal(err)
++	}
++}
+diff --git a/proxy/vless/inbound/inbound.go b/proxy/vless/inbound/inbound.go
+index 56928740499420c0e94e037a1facc7ee58419ae3..8bfa87758b9cf88a8fe05a195fe54e4fe038de7e 100644
+--- a/proxy/vless/inbound/inbound.go
++++ b/proxy/vless/inbound/inbound.go
+@@ -8,6 +8,7 @@ import (
+ 	"io"
+ 	"strconv"
+ 	"strings"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/app/dispatcher"
+@@ -72,6 +73,10 @@ func init() {
+ 
+ // Handler is an inbound connection handler that handles messages in VLess protocol.
+ type Handler struct {
++	usersMu                sync.Mutex
++	active                 map[credential]map[*activeFlow]struct{}
++	history                map[credential]credentialRecord
++	retiredWire            map[[32]byte]struct{}
+ 	inboundHandlerManager  feature_inbound.Manager
+ 	policyManager          policy.Manager
+ 	stats                  stats.Manager
+@@ -236,13 +241,27 @@ func (h *Handler) Close() error {
+ 
+ // AddUser implements proxy.UserManager.AddUser().
+ func (h *Handler) AddUser(ctx context.Context, u *protocol.MemoryUser) error {
++	h.usersMu.Lock()
++	defer h.usersMu.Unlock()
++	if _, retired := h.retiredWire[userWire(u)]; retired || h.history[credentialOf(u)].retired {
++		return errors.New("credential has been retired")
++	}
+ 	return h.validator.Add(u)
+ }
+ 
+ // RemoveUser implements proxy.UserManager.RemoveUser().
+ func (h *Handler) RemoveUser(ctx context.Context, e string) error {
+-	h.RemoveReverse(h.validator.GetByEmail(e))
+-	return h.validator.Del(e)
++	h.usersMu.Lock()
++	defer h.usersMu.Unlock()
++	u := h.validator.GetByEmail(e)
++	h.RemoveReverse(u)
++	if err := h.validator.Del(e); err != nil {
++		return err
++	}
++	if u != nil {
++		h.remember(credentialOf(u), credentialRecord{wire: userWire(u)})
++	}
++	return nil
+ }
+ 
+ // GetUser implements proxy.UserManager.GetUser().
+@@ -525,6 +544,11 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+ 	if err := connection.SetReadDeadline(time.Time{}); err != nil {
+ 		errors.LogWarningInner(ctx, err, "unable to set back read deadline")
+ 	}
++	ctx, finish, err := h.admit(ctx, request.User, connection)
++	if err != nil {
++		return err
++	}
++	defer finish()
+ 	errors.LogInfo(ctx, "received request for ", request.Destination())
+ 
+ 	inbound := session.InboundFromContext(ctx)
+diff --git a/proxy/vless/validator.go b/proxy/vless/validator.go
+index fc5dc95e4a310bbbcf2d1d432ffb886618925ed8..c8989bd467e46e29427312fef41ee763a1b8c1e3 100644
+--- a/proxy/vless/validator.go
++++ b/proxy/vless/validator.go
+@@ -1,6 +1,7 @@
+ package vless
+ 
+ import (
++	"crypto/sha256"
+ 	"strings"
+ 	"sync"
+ 
+@@ -39,7 +40,13 @@ func (v *MemoryValidator) Add(u *protocol.MemoryUser) error {
+ 			return errors.New("User ", u.Email, " already exists.")
+ 		}
+ 	}
+-	v.users.Store(ProcessUUID(u.Account.(*MemoryAccount).ID.UUID()), u)
++	_, loaded := v.users.LoadOrStore(ProcessUUID(u.Account.(*MemoryAccount).ID.UUID()), u)
++	if loaded {
++		if u.Email != "" {
++			v.email.CompareAndDelete(strings.ToLower(u.Email), u)
++		}
++		return errors.New("wire-equivalent VLESS user already exists")
++	}
+ 	return nil
+ }
+ 
+@@ -54,7 +61,7 @@ func (v *MemoryValidator) Del(e string) error {
+ 		return errors.New("User ", e, " not found.")
+ 	}
+ 	v.email.Delete(le)
+-	v.users.Delete(ProcessUUID(u.(*protocol.MemoryUser).Account.(*MemoryAccount).ID.UUID()))
++	v.users.CompareAndDelete(ProcessUUID(u.(*protocol.MemoryUser).Account.(*MemoryAccount).ID.UUID()), u)
+ 	return nil
+ }
+ 
+@@ -67,6 +74,25 @@ func (v *MemoryValidator) Get(id uuid.UUID) *protocol.MemoryUser {
+ 	return nil
+ }
+ 
++// WireFingerprint hashes the canonical UUID that is actually authenticated.
++func WireFingerprint(id uuid.UUID) [sha256.Size]byte {
++	wire := uuid.UUID(ProcessUUID(id))
++	return sha256.Sum256([]byte(wire.String()))
++}
++
++// FindWireFingerprint includes anonymous users, which GetAll omits.
++func (v *MemoryValidator) FindWireFingerprint(digest [sha256.Size]byte) *protocol.MemoryUser {
++	var match *protocol.MemoryUser
++	v.users.Range(func(key, value any) bool {
++		if WireFingerprint(uuid.UUID(key.([16]byte))) == digest {
++			match = value.(*protocol.MemoryUser)
++			return false
++		}
++		return true
++	})
++	return match
++}
++
+ // Get a VLESS user with email, nil if user doesn't exist.
+ func (v *MemoryValidator) GetByEmail(email string) *protocol.MemoryUser {
+ 	email = strings.ToLower(email)
+diff --git a/transport/internet/splithttp/drain_test.go b/transport/internet/splithttp/drain_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..8264e01e96dda97a9febdf2f0c91369cf3bb5530
+--- /dev/null
++++ b/transport/internet/splithttp/drain_test.go
+@@ -0,0 +1,102 @@
++package splithttp
++
++import (
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/signal/done"
++)
++
++type enteredWriter struct {
++	http.ResponseWriter
++	entered chan struct{}
++}
++
++func (w enteredWriter) Write(p []byte) (int, error) {
++	close(w.entered)
++	return w.ResponseWriter.Write(p)
++}
++func (w enteredWriter) Flush()                      { w.ResponseWriter.(http.Flusher).Flush() }
++func (w enteredWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
++
++func TestCloseUnblocksFlowControlledStreamOnSharedHTTP2(t *testing.T) {
++	opened := make(chan *httpServerConn, 1)
++	entered := make(chan struct{})
++	completed := make(chan error, 1)
++	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Peer", r.RemoteAddr)
++		if r.URL.Path == "/echo" {
++			w.WriteHeader(http.StatusOK)
++			w.(http.Flusher).Flush()
++			var b [1]byte
++			for {
++				if _, err := io.ReadFull(r.Body, b[:]); err != nil {
++					return
++				}
++				if _, err := w.Write(b[:]); err != nil {
++					return
++				}
++				w.(http.Flusher).Flush()
++			}
++		}
++		w.WriteHeader(http.StatusOK)
++		w.(http.Flusher).Flush()
++		c := &httpServerConn{Instance: done.New(), Reader: r.Body, ResponseWriter: enteredWriter{w, entered}}
++		opened <- c
++		go func() { _, err := c.Write(make([]byte, 16<<20)); completed <- err }()
++		select {
++		case <-c.Wait():
++		case <-r.Context().Done():
++		}
++		c.Close()
++	}))
++	srv.EnableHTTP2 = true
++	srv.StartTLS()
++	defer srv.Close()
++	client := srv.Client()
++	client.Timeout = 8 * time.Second
++	resp, err := client.Get(srv.URL + "/target")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer resp.Body.Close()
++	if resp.ProtoMajor != 2 {
++		t.Fatal("expected HTTP/2")
++	}
++	c := <-opened
++	<-entered
++	source, sink := io.Pipe()
++	defer sink.Close()
++	survivor, err := client.Post(srv.URL+"/echo", "application/octet-stream", source)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer survivor.Body.Close()
++	if survivor.Header.Get("Peer") != resp.Header.Get("Peer") {
++		t.Fatal("distinct HTTP/2 connections")
++	}
++	sibling := func(value byte) {
++		t.Helper()
++		if _, err := sink.Write([]byte{value}); err != nil {
++			t.Fatal(err)
++		}
++		var b [1]byte
++		if _, err := io.ReadFull(survivor.Body, b[:]); err != nil || b[0] != value {
++			t.Fatal("same surviving HTTP/2 stream lost a nonce", err)
++		}
++	}
++	sibling(19)
++	go c.Close()
++	select {
++	case err := <-completed:
++		if err == nil {
++			t.Fatal("blocked write unexpectedly delivered")
++		}
++	case <-time.After(time.Second):
++		t.Fatal("closing logical stream did not interrupt its blocked write")
++	}
++	sibling(37)
++}
+diff --git a/transport/internet/splithttp/hub.go b/transport/internet/splithttp/hub.go
+index 5ec3173de954b07c3a1bdac6c56866334ab7d08a..d2d319bdc2eaff214ab4f87b2cccfea858679d9d 100644
+--- a/transport/internet/splithttp/hub.go
++++ b/transport/internet/splithttp/hub.go
+@@ -407,6 +407,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ }
+ 
+ type httpServerConn struct {
++	closeOnce sync.Once
+ 	sync.Mutex
+ 	*done.Instance
+ 	io.Reader // no need to Close request.Body
+@@ -427,9 +428,17 @@ func (c *httpServerConn) Write(b []byte) (int, error) {
+ }
+ 
+ func (c *httpServerConn) Close() error {
+-	c.Lock()
+-	defer c.Unlock()
+-	return c.Instance.Close()
++	c.closeOnce.Do(func() {
++		if !c.TryLock() {
++			// A peer can leave this stream's flow-control window exhausted forever.
++			// HTTP/2 and HTTP/3 apply this deadline to this response stream.
++			http.NewResponseController(c.ResponseWriter).SetWriteDeadline(time.Now())
++			c.Lock()
++		}
++		defer c.Unlock()
++		c.Instance.Close()
++	})
++	return nil
+ }
+ 
+ type Listener struct {
+diff --git a/transport/pipe/impl.go b/transport/pipe/impl.go
+index 81172906c65676ba7025578b6f4e29fc69748918..f93d70fe77dbb10b0bf41ffc4f0e58e3b97ae8b0 100644
+--- a/transport/pipe/impl.go
++++ b/transport/pipe/impl.go
+@@ -88,8 +88,13 @@ func (p *pipe) readMultiBufferInternal() (buf.MultiBuffer, error) {
+ 	return data, nil
+ }
+ 
+-func (p *pipe) ReadMultiBuffer() (buf.MultiBuffer, error) {
++func (p *pipe) readMultiBufferUntil(stop <-chan struct{}) (buf.MultiBuffer, error) {
+ 	for {
++		select {
++		case <-stop:
++			return nil, io.EOF
++		default:
++		}
+ 		data, err := p.readMultiBufferInternal()
+ 		if data != nil || err != nil {
+ 			p.writeSignal.Signal()
+@@ -99,6 +104,8 @@ func (p *pipe) ReadMultiBuffer() (buf.MultiBuffer, error) {
+ 		select {
+ 		case <-p.readSignal.Wait():
+ 		case <-p.done.Wait():
++		case <-stop:
++			return nil, io.EOF
+ 		case err = <-p.errChan:
+ 			return nil, err
+ 		}
+diff --git a/transport/pipe/reader.go b/transport/pipe/reader.go
+index 79f0ac033f5e9a7815783c70c61e6f9c5db2b0af..3c3f617e715bf92ecf86de7808b0a71e85bbb876 100644
+--- a/transport/pipe/reader.go
++++ b/transport/pipe/reader.go
+@@ -13,7 +13,13 @@ type Reader struct {
+ 
+ // ReadMultiBuffer implements buf.Reader.
+ func (r *Reader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+-	return r.pipe.ReadMultiBuffer()
++	return r.pipe.readMultiBufferUntil(nil)
++}
++
++// ReadMultiBufferUntil lets a detached XUDP session release its reader without
++// closing the underlying association that another carrier can resume.
++func (r *Reader) ReadMultiBufferUntil(stop <-chan struct{}) (buf.MultiBuffer, error) {
++	return r.pipe.readMultiBufferUntil(stop)
+ }
+ 
+ // ReadMultiBufferTimeout reads content from a pipe within the given duration, or returns buf.ErrTimeout otherwise.

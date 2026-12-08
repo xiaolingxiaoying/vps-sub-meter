@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::config::{ArgoWsInbound, Config, EngineKind, WsProtocol};
-use crate::secrets::Secrets;
+use crate::secrets::{Secrets, SubscriptionNodeCredentials};
 
 use super::{CertPaths, CompileError};
 
@@ -40,6 +40,15 @@ pub fn compile_xray_server(
     config: &Config,
     secrets: &Secrets,
     certs: &CertPaths,
+) -> Result<Option<String>, CompileError> {
+    compile_xray_server_with_users(config, secrets, certs, None)
+}
+
+pub(super) fn compile_xray_server_with_users(
+    config: &Config,
+    secrets: &Secrets,
+    certs: &CertPaths,
+    subscriptions: Option<&[SubscriptionNodeCredentials]>,
 ) -> Result<Option<String>, CompileError> {
     if !config.any_xray_enabled() {
         return Ok(None);
@@ -115,16 +124,24 @@ pub fn compile_xray_server(
         };
         let decoy = config.nodes.vless_reality_pqc.decoy_sni.trim();
         let s = &secrets.vless_reality_pqc;
+        let clients = proxy_users(
+            subscriptions,
+            json!({
+                "id": s.uuid, "flow": "xtls-rprx-vision"
+            }),
+            |credentials| {
+                Ok(json!({
+                    "id": credentials.reality_uuid, "email": credentials.id, "flow": "xtls-rprx-vision"
+                }))
+            },
+        )?;
         inbounds.push(json!({
             "tag": "vless-reality-pqc",
             "listen": listen,
             "port": port,
             "protocol": "vless",
             "settings": {
-                "clients": [{
-                    "id": s.uuid,
-                    "flow": "xtls-rprx-vision"
-                }],
+                "clients": clients,
                 "decryption": s.vless_decryption
             },
             "streamSettings": {
@@ -145,13 +162,16 @@ pub fn compile_xray_server(
     if config.nodes.vless_xhttp_pqc.enabled {
         let s = &secrets.vless_xhttp_pqc;
         let sni = config.tls_sni();
+        let clients = proxy_users(subscriptions, json!({ "id": s.uuid }), |credentials| {
+            Ok(json!({ "id": credentials.xhttp_uuid, "email": credentials.id }))
+        })?;
         inbounds.push(json!({
             "tag": "vless-xhttp-pqc",
             "listen": "0.0.0.0",
             "port": config.nodes.vless_xhttp_pqc.port,
             "protocol": "vless",
             "settings": {
-                "clients": [{ "id": s.uuid }],
+                "clients": clients,
                 "decryption": s.vless_decryption
             },
             "streamSettings": {
@@ -183,7 +203,13 @@ pub fn compile_xray_server(
             .filter(|w| w.engine == EngineKind::Xray)
         {
             if let Some(sec) = secrets.argo_ws.get(&ws.id) {
-                inbounds.push(render_xray_ws_inbound(ws, &sec.uuid, &sec.path, certs));
+                let clients =
+                    proxy_users(subscriptions, json!({ "id": sec.uuid }), |credentials| {
+                        Ok(json!({ "id": argo_uuid(credentials, ws)?, "email": credentials.id }))
+                    })?;
+                inbounds.push(render_xray_ws_inbound(ws, clients, &sec.path, certs));
+            } else if subscriptions.is_some() {
+                return Err(missing_argo_transport(ws));
             }
         }
     }
@@ -215,7 +241,12 @@ pub fn compile_xray_server(
     Ok(Some(serde_json::to_string_pretty(&doc).unwrap()))
 }
 
-fn render_xray_ws_inbound(ws: &ArgoWsInbound, uuid: &str, path: &str, certs: &CertPaths) -> Value {
+fn render_xray_ws_inbound(
+    ws: &ArgoWsInbound,
+    clients: Vec<Value>,
+    path: &str,
+    certs: &CertPaths,
+) -> Value {
     let mut stream = json!({
         "network": "ws",
         "security": if ws.tls { "tls" } else { "none" },
@@ -231,8 +262,8 @@ fn render_xray_ws_inbound(ws: &ArgoWsInbound, uuid: &str, path: &str, certs: &Ce
         });
     }
     let settings = match ws.protocol {
-        WsProtocol::Vless => json!({ "clients": [{ "id": uuid }], "decryption": "none" }),
-        WsProtocol::Vmess => json!({ "clients": [{ "id": uuid }] }),
+        WsProtocol::Vless => json!({ "clients": clients, "decryption": "none" }),
+        WsProtocol::Vmess => json!({ "clients": clients }),
     };
     json!({
         "tag": format!("argo-{}", ws.id),
@@ -252,6 +283,15 @@ pub fn compile_singbox_server(
     secrets: &Secrets,
     certs: &CertPaths,
 ) -> Result<Option<String>, CompileError> {
+    compile_singbox_server_with_users(config, secrets, certs, None)
+}
+
+pub(super) fn compile_singbox_server_with_users(
+    config: &Config,
+    secrets: &Secrets,
+    certs: &CertPaths,
+    subscriptions: Option<&[SubscriptionNodeCredentials]>,
+) -> Result<Option<String>, CompileError> {
     if !config.any_singbox_enabled() {
         return Ok(None);
     }
@@ -259,15 +299,23 @@ pub fn compile_singbox_server(
     let mut inbounds = Vec::new();
 
     if config.nodes.anytls_tcp.enabled {
+        let users = proxy_users(
+            subscriptions,
+            json!({
+                "name": "default", "password": secrets.anytls_tcp.password
+            }),
+            |credentials| {
+                Ok(json!({
+                    "name": credentials.id, "password": credentials.anytls_password
+                }))
+            },
+        )?;
         inbounds.push(json!({
             "type": "anytls",
             "tag": "anytls-tcp",
             "listen": "0.0.0.0",
             "listen_port": config.nodes.anytls_tcp.port,
-            "users": [{
-                "name": "default",
-                "password": secrets.anytls_tcp.password
-            }],
+            "users": users,
             "padding_scheme": ANYTLS_PADDING_SCHEME,
             "tls": {
                 "enabled": true,
@@ -280,6 +328,17 @@ pub fn compile_singbox_server(
 
     if config.nodes.hysteria2_hop.enabled {
         let hy = &config.nodes.hysteria2_hop;
+        let users = proxy_users(
+            subscriptions,
+            json!({
+                "name": "default", "password": secrets.hysteria2_hop.password
+            }),
+            |credentials| {
+                Ok(json!({
+                    "name": credentials.id, "password": credentials.hysteria2_password
+                }))
+            },
+        )?;
         let mut obj = json!({
             "type": "hysteria2",
             "tag": "hysteria2-hop",
@@ -287,10 +346,7 @@ pub fn compile_singbox_server(
             "listen_port": hy.port,
             "up_mbps": hy.server_up_mbps,
             "down_mbps": hy.server_down_mbps,
-            "users": [{
-                "name": "default",
-                "password": secrets.hysteria2_hop.password
-            }],
+            "users": users,
             "tls": {
                 "enabled": true,
                 "server_name": sni,
@@ -309,16 +365,23 @@ pub fn compile_singbox_server(
     }
 
     if config.nodes.tuic_bbr.enabled {
+        let users = proxy_users(
+            subscriptions,
+            json!({
+                "name": "default", "uuid": secrets.tuic_bbr.uuid, "password": secrets.tuic_bbr.password
+            }),
+            |credentials| {
+                Ok(json!({
+                    "name": credentials.id, "uuid": credentials.tuic_uuid, "password": credentials.tuic_password
+                }))
+            },
+        )?;
         inbounds.push(json!({
             "type": "tuic",
             "tag": "tuic-bbr",
             "listen": "0.0.0.0",
             "listen_port": config.nodes.tuic_bbr.port,
-            "users": [{
-                "name": "default",
-                "uuid": secrets.tuic_bbr.uuid,
-                "password": secrets.tuic_bbr.password
-            }],
+            "users": users,
             "congestion_control": "bbr",
             "zero_rtt_handshake": true,
             "auth_timeout": "3s",
@@ -341,6 +404,14 @@ pub fn compile_singbox_server(
             .filter(|w| w.engine == EngineKind::SingBox)
         {
             if let Some(sec) = secrets.argo_ws.get(&ws.id) {
+                let legacy = if ws.protocol == WsProtocol::Vless {
+                    json!({ "uuid": sec.uuid })
+                } else {
+                    json!({ "uuid": sec.uuid, "alterId": 0 })
+                };
+                let users = proxy_users(subscriptions, legacy, |credentials| {
+                    Ok(json!({ "uuid": argo_uuid(credentials, ws)?, "name": credentials.id }))
+                })?;
                 let mut inbound = json!({
                     "type": match ws.protocol {
                         WsProtocol::Vless => "vless",
@@ -349,11 +420,7 @@ pub fn compile_singbox_server(
                     "tag": format!("argo-{}", ws.id),
                     "listen": ws.listen,
                     "listen_port": ws.port,
-                    "users": [if ws.protocol == WsProtocol::Vless {
-                        json!({ "uuid": sec.uuid })
-                    } else {
-                        json!({ "uuid": sec.uuid, "alterId": 0 })
-                    }],
+                    "users": users,
                     "transport": {
                         "type": "ws",
                         "path": sec.path
@@ -369,6 +436,8 @@ pub fn compile_singbox_server(
                     });
                 }
                 inbounds.push(inbound);
+            } else if subscriptions.is_some() {
+                return Err(missing_argo_transport(ws));
             }
         }
     }
@@ -404,6 +473,32 @@ pub fn compile_singbox_server(
         "route": { "rules": rules }
     });
     Ok(Some(serde_json::to_string_pretty(&doc).unwrap()))
+}
+
+fn proxy_users(
+    subscriptions: Option<&[SubscriptionNodeCredentials]>,
+    legacy: Value,
+    render: impl FnMut(&SubscriptionNodeCredentials) -> Result<Value, CompileError>,
+) -> Result<Vec<Value>, CompileError> {
+    match subscriptions {
+        Some(subscriptions) => subscriptions.iter().map(render).collect(),
+        None => Ok(vec![legacy]),
+    }
+}
+
+pub(super) fn argo_uuid<'a>(
+    credentials: &'a SubscriptionNodeCredentials,
+    ws: &ArgoWsInbound,
+) -> Result<&'a str, CompileError> {
+    credentials
+        .argo_uuids
+        .get(&ws.id)
+        .map(String::as_str)
+        .ok_or_else(|| CompileError::Format(format!("Argo 入站缺少订阅节点凭据: {}", ws.id)))
+}
+
+pub(super) fn missing_argo_transport(ws: &ArgoWsInbound) -> CompileError {
+    CompileError::Format(format!("Argo 入站缺少传输配置: {}", ws.id))
 }
 
 #[cfg(test)]

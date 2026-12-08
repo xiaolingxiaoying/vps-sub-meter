@@ -941,6 +941,54 @@ fi
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_prepared_revocable_cores_script_has_valid_syntax_and_rejects_bad_signature(self):
+        if run_bash("command -v jq >/dev/null").returncode != 0:
+            self.skipTest("jq is required for revocable-cores test")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            pack = to_bash_path(REPO_ROOT / "scripts/prepare-installer.py")
+            tmpl = to_bash_path(REPO_ROOT / "scripts/revocable-cores.sh")
+            result = run_bash(
+                f"""
+                cd '{to_bash_path(work)}'
+                openssl genpkey -algorithm ED25519 -out fixture.pem
+                public_key=$(openssl pkey -in fixture.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \\n')
+                VSM_RELEASE_PUBLIC_KEY_HEX="$public_key" python3 '{pack}' --template '{tmpl}' revocable-cores.sh
+                bash -n revocable-cores.sh
+                ! grep -q '@VSM_RELEASE_' revocable-cores.sh
+                """,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_ly_pick_token_name_marks_pending_without_labeling_as_default(self):
+        if run_bash("command -v jq >/dev/null").returncode != 0:
+            self.skipTest("jq is required for menu token test")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ly_lib = root / "ly_lib.sh"
+            ly = (REPO_ROOT / "scripts/ly.sh").read_text(encoding="utf-8")
+            ly_lib.write_text(ly.removesuffix("\nmain\n"), encoding="utf-8", newline="\n")
+            shutil.copyfile(REPO_ROOT / "scripts/core-paths.sh", root / "core-paths.sh")
+            result = run_bash(
+                f"""
+                set +e
+                source '{to_bash_path(ly_lib)}'
+                vsm() {{
+                  if [[ $1 == token && $2 == list ]]; then
+                    printf '%s\n' '[{{"name":"sub-pending","masked":"tok***111","default":false,"status":"pending"}},{{"name":"sub-default","masked":"tok***222","default":true,"status":"active"}}]'
+                  fi
+                }}
+                choose() {{ answer=1; return 0; }}
+                menu_item() {{ printf 'ITEM:%s:%s\n' "$1" "$2"; }}
+                pick_token_name '选择要吊销的凭据' 1 revoke
+                printf 'PICKED=%s\n' "$picked_token_name"
+                """,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("ITEM:1:sub-pending  tok***111  (待断连)", result.stdout)
+            self.assertIn("ITEM:2:sub-default  tok***222  (默认)", result.stdout)
+            self.assertIn("PICKED=sub-pending", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

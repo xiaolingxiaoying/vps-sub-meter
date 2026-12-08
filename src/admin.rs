@@ -11,6 +11,7 @@ use vps_sub_meter::{
     apply,
     config::{Config, ConfigError, NodeId, VAR_DIR, check_node_port},
     plan, qr,
+    revocation::{self, Core, Revocations, Status as RevocationStatus},
     secrets::{Secrets, SubscriptionToken, random_urlsafe},
     store,
     traffic::TrafficSnapshot,
@@ -194,12 +195,24 @@ pub enum TokenCmd {
         #[arg(long)]
         json: bool,
     },
-    /// 新增一个设备凭据
+    /// 新增订阅凭据
     Add { name: String },
     /// 轮换默认订阅凭据
     Rotate,
     /// 吊销指定名称的订阅凭据
     Revoke { name: String },
+    /// 启用每订阅独立节点凭据，替换已经发布的共享节点身份
+    Isolate {
+        #[arg(long)]
+        yes: bool,
+    },
+    /// 查看独立节点凭据的启用状态
+    Status,
+    #[command(hide = true)]
+    PrepareCore {
+        #[arg(value_enum)]
+        core: Core,
+    },
 }
 
 #[derive(Args)]
@@ -527,18 +540,40 @@ fn randomize_node_ports(cfg: &mut Config, probe_local_ports: bool) -> Result<(),
 
 fn token_list_entries(root: &Path) -> Result<serde_json::Value, String> {
     let secrets = Secrets::load_or_default(root).map_err(|e| e.to_string())?;
+    let revocations = subscription_revocations(root, &secrets)?;
+    let mut can_be_default = true;
     let entries: Vec<_> = secrets
         .tokens
         .iter()
-        .enumerate()
-        .map(|(index, token)| TokenSummary {
-            name: &token.name,
-            created_at: token.created_at,
-            masked: mask_token(&token.token),
-            default: index == 0,
+        .map(|token| {
+            let status = token
+                .node_credentials
+                .as_ref()
+                .and_then(|identity| revocations.status(&identity.id));
+            let is_default = status.is_none() && can_be_default;
+            can_be_default &= !is_default;
+            TokenSummary {
+                name: &token.name,
+                created_at: token.created_at,
+                masked: mask_token(&token.token),
+                default: is_default,
+                status: match status {
+                    Some(RevocationStatus::Pending) => "pending",
+                    Some(RevocationStatus::Complete) => "revoked",
+                    None => "active",
+                },
+            }
         })
         .collect();
     serde_json::to_value(entries).map_err(|e| e.to_string())
+}
+
+fn subscription_revocations(root: &Path, secrets: &Secrets) -> Result<Revocations, String> {
+    if secrets.isolated_subscriptions {
+        Revocations::load(root).map_err(|e| e.to_string())
+    } else {
+        Ok(Revocations::default())
+    }
 }
 
 fn token_mutate(root: &Path, command: TokenCmd) -> Result<(), String> {
@@ -556,6 +591,7 @@ fn token_mutate(root: &Path, command: TokenCmd) -> Result<(), String> {
                     name: name.to_owned(),
                     token: random_urlsafe(32).map_err(|e| e.to_string())?,
                     created_at: chrono::Utc::now().timestamp(),
+                    node_credentials: None,
                 });
             }
             TokenCmd::Rotate => {
@@ -570,7 +606,7 @@ fn token_mutate(root: &Path, command: TokenCmd) -> Result<(), String> {
                 }
                 tokens.remove(index);
             }
-            TokenCmd::List { .. } => unreachable!(),
+            _ => unreachable!(),
         }
         Ok(())
     })
@@ -583,11 +619,26 @@ pub fn sub(root: &Path, args: SubArgs) -> Result<(), String> {
         None => Config::load(root).map_err(|error| error.to_string())?,
     };
     let secrets = Secrets::load_or_default(root).map_err(|e| e.to_string())?;
+    let revocations = subscription_revocations(root, &secrets)?;
     let generation = store::current_generation(root).ok().flatten();
-    let token = match args.token_name {
-        Some(name) => &secrets.tokens[token_index(&secrets.tokens, &name)?].token,
-        None => secrets.primary_token().ok_or("尚未生成订阅凭据")?,
+    let is_active = |token: &SubscriptionToken| {
+        token
+            .node_credentials
+            .as_ref()
+            .is_none_or(|identity| revocations.status(&identity.id).is_none())
     };
+    let selected = match args.token_name {
+        Some(name) => &secrets.tokens[token_index(&secrets.tokens, &name)?],
+        None => secrets
+            .tokens
+            .iter()
+            .find(|token| is_active(token))
+            .ok_or("尚未生成订阅凭据")?,
+    };
+    if !is_active(selected) {
+        return Err("该订阅凭据已停用".into());
+    }
+    let token = &selected.token;
     let legacy = store::PublishedSubscription::from_config(&config);
     let subscription = generation
         .as_ref()
@@ -686,15 +737,75 @@ fn subscription_links(
 }
 
 pub fn token(root: &Path, command: TokenCmd) -> Result<(), String> {
+    if let TokenCmd::PrepareCore { core } = command {
+        return core.prepare(root).map_err(|e| e.to_string());
+    }
     if let TokenCmd::List { json } = command {
         let entries = token_list_entries(root)?;
         if json {
             return print_json(&entries);
         }
-        let secrets = Secrets::load_or_default(root).map_err(|e| e.to_string())?;
-        for (index, token) in secrets.tokens.iter().enumerate() {
-            let suffix = if index == 0 { "（默认）" } else { "" };
-            println!("{} {}{suffix}", token.name, mask_token(&token.token));
+        for entry in entries.as_array().expect("token entries are an array") {
+            let suffix = if entry["default"] == true {
+                "（默认）"
+            } else {
+                ""
+            };
+            println!(
+                "{} {}{suffix} [{}]",
+                entry["name"].as_str().unwrap_or_default(),
+                entry["masked"].as_str().unwrap_or_default(),
+                entry["status"].as_str().unwrap_or_default()
+            );
+        }
+        return Ok(());
+    }
+
+    let secrets = Secrets::load_or_default(root).map_err(|e| e.to_string())?;
+    if matches!(command, TokenCmd::Status) {
+        let applied = store::applied_config(root).map_err(|e| e.to_string())?;
+        let config = match applied.clone() {
+            Some(config) => config,
+            None => Config::load(root).map_err(|e| e.to_string())?,
+        };
+        let revocations = subscription_revocations(root, &secrets)?;
+        return print_json(&json!({
+            "isolated": secrets.isolated_subscriptions,
+            "supported": revocation::supported(&config),
+            "cores_installed": (!config.any_xray_enabled() || Core::Xray.binary(root).is_file())
+                && (!config.any_singbox_enabled() || Core::SingBox.binary(root).is_file()),
+            "applied": applied.is_some(),
+            "pending_revocations": revocations.has_pending(),
+        }));
+    }
+
+    if let TokenCmd::Isolate { yes } = command {
+        if !yes {
+            return Err("首次切换会替换旧节点身份，请确认维护窗口后使用 --yes".into());
+        }
+        apply::edit_subscriptions(root, apply::SubscriptionEdit::Enable)
+            .map_err(|e| e.to_string())?;
+        println!("已启用独立节点凭据，请刷新已导入的订阅");
+        return Ok(());
+    }
+
+    if secrets.isolated_subscriptions {
+        match command {
+            TokenCmd::Revoke { name } => {
+                revocation::revoke(root, &name)?;
+                println!("已吊销订阅，相关节点凭据和连接已撤销");
+            }
+            TokenCmd::Add { name } => {
+                apply::edit_subscriptions(root, apply::SubscriptionEdit::Add(name))
+                    .map_err(|e| e.to_string())?;
+                println!("已新增独立订阅凭据");
+            }
+            TokenCmd::Rotate => {
+                apply::edit_subscriptions(root, apply::SubscriptionEdit::RotateLink)
+                    .map_err(|e| e.to_string())?;
+                println!("已轮换默认订阅链接");
+            }
+            _ => unreachable!(),
         }
         return Ok(());
     }
@@ -722,6 +833,7 @@ struct TokenSummary<'a> {
     created_at: i64,
     masked: String,
     default: bool,
+    status: &'static str,
 }
 
 fn mask_token(token: &str) -> String {

@@ -288,6 +288,20 @@ install_from_dir() {
     install -m 0755 "$src/scripts/$s" "$lib/.$s.new"
     mv -fT "$lib/.$s.new" "$lib/$s"
   done
+  if [[ -f "$src/scripts/revocable-cores.sh" && ! -L "$src/scripts/revocable-cores.sh" ]]; then
+    install -m 0755 "$src/scripts/revocable-cores.sh" "$lib/.revocable-cores.sh.new"
+    mv -fT "$lib/.revocable-cores.sh.new" "$lib/revocable-cores.sh"
+  fi
+  if [[ -d "$src/revocable" && ! -L "$src/revocable" ]]; then
+    local core
+    install -d -m 0755 "$lib/revocable"
+    for core in xray sing-box; do
+      if [[ -f "$src/revocable/$core" && ! -L "$src/revocable/$core" ]]; then
+        install -m 0755 "$src/revocable/$core" "$lib/revocable/.$core.new"
+        mv -fT "$lib/revocable/.$core.new" "$lib/revocable/$core"
+      fi
+    done
+  fi
   if [[ "$ROOT" == "/" ]]; then
     cat >"${prefix}/usr/local/bin/.vsm.new" <<'EOF'
 #!/usr/bin/env bash

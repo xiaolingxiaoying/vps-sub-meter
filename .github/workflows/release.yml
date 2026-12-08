@@ -86,14 +86,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.0'
+          cache: false
       - run: cargo build --release --locked --no-default-features
       - run: |
           mkdir -p dist
           install -m 0755 target/release/vps-sub-meter "dist/vps-sub-meter-linux-${{ matrix.arch }}"
+          core_stage=$(mktemp -d)
+          bash scripts/check-core-revocation.sh --build "$core_stage"
+          tar -czf "dist/revocable-cores-linux-${{ matrix.arch }}.tar.gz" \
+            --owner=0 --group=0 --numeric-owner -C "$core_stage" xray sing-box
       - uses: actions/upload-artifact@v4
         with:
           name: release-vsm-${{ matrix.arch }}
-          path: dist/vps-sub-meter-linux-${{ matrix.arch }}
+          path: |
+            dist/vps-sub-meter-linux-${{ matrix.arch }}
+            dist/revocable-cores-linux-${{ matrix.arch }}.tar.gz
 
   package:
     needs: [validate, ci, build]
@@ -127,6 +137,7 @@ jobs:
 
           VSM_RELEASE_PUBLIC_KEY_HEX="$PUBLIC_KEY_HEX" python3 scripts/prepare-installer.py --template scripts/install.sh dist/install.sh
           VSM_RELEASE_PUBLIC_KEY_HEX="$PUBLIC_KEY_HEX" python3 scripts/prepare-installer.py --template scripts/upgrade.sh dist/upgrade.sh
+          VSM_RELEASE_PUBLIC_KEY_HEX="$PUBLIC_KEY_HEX" python3 scripts/prepare-installer.py --template scripts/revocable-cores.sh dist/revocable-cores.sh
           install -m 0755 scripts/uninstall.sh dist/uninstall.sh
 
           bundle_stage=$(mktemp -d)
@@ -137,14 +148,16 @@ jobs:
           install -m 0755 scripts/{ly.sh,cores.sh,core-paths.sh,sing-box-template.sh,cert.sh,net.sh,argo.sh,migrate-sbctl.sh,migrate_legacy.py,uninstall.sh,operation-lock.sh} "$bundle_stage/scripts/"
           install -m 0755 dist/install.sh "$bundle_stage/scripts/install.sh"
           install -m 0755 dist/upgrade.sh "$bundle_stage/scripts/upgrade.sh"
+          install -m 0755 dist/revocable-cores.sh "$bundle_stage/scripts/revocable-cores.sh"
           tar -czf dist/vps-sub-meter-bundle.tar.gz --owner=0 --group=0 --numeric-owner -C "$bundle_stage" templates scripts
 
           for arch in amd64 arm64; do
             bash scripts/generate-manifest.sh \
               "$RELEASE_REPOSITORY" "$TAG" "$arch" \
-              "dist/vps-sub-meter-linux-$arch" "dist/vps-sub-meter-bundle.tar.gz" "dist/manifest-$arch.json"
+              "dist/vps-sub-meter-linux-$arch" "dist/vps-sub-meter-bundle.tar.gz" "dist/manifest-$arch.json" \
+              "dist/revocable-cores-linux-$arch.tar.gz"
           done
-          ( cd dist && sha256sum vps-sub-meter-linux-* vps-sub-meter-bundle.tar.gz manifest-*.json install.sh upgrade.sh uninstall.sh > SHA256SUMS )
+          ( cd dist && sha256sum vps-sub-meter-linux-* vps-sub-meter-bundle.tar.gz revocable-cores-linux-* manifest-*.json install.sh upgrade.sh uninstall.sh revocable-cores.sh > SHA256SUMS )
 
           retry() {
             for n in 1 2 3 4 5; do

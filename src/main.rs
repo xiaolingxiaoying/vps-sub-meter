@@ -117,6 +117,11 @@ fn main() -> ExitCode {
                     cmd: admin::ConfigCmd::Apply { .. } | admin::ConfigCmd::RefreshExternal { .. }
                 }
                 | Commands::Keys { .. }
+                | Commands::Token {
+                    cmd: admin::TokenCmd::Isolate { .. }
+                        | admin::TokenCmd::Add { .. }
+                        | admin::TokenCmd::Rotate
+                }
         )
         && unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) } == libc::SIG_ERR
     {

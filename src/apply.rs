@@ -1,6 +1,7 @@
 //! Transactional configuration validation, generation publication, systemd unit
 //! reconciliation, readiness verification, differential updates, and automatic rollback.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,7 +11,10 @@ use sha2::{Digest, Sha256};
 use crate::config::{CONFIG_REL, Config, VAR_DIR};
 use crate::host_state;
 use crate::render::{self, ClientBundle, CompiledDeployment};
-use crate::secrets::{Secrets, random_hex};
+use crate::revocation::{self, Core, Revocations};
+use crate::secrets::{
+    Secrets, SubscriptionNodeCredentials, SubscriptionToken, random_hex, random_urlsafe,
+};
 use crate::store::{
     self, APPLIED_CONFIG_REL, CURRENT_REL, GenerationMeta, SERVE_AUTH_REL, SINGBOX_CONFIG_REL,
     ServeAuth, XRAY_CONFIG_REL,
@@ -259,6 +263,96 @@ pub fn apply_all(root: &Path) -> Result<ApplyReport, ApplyError> {
     apply_inputs(root, None, None, None, None)
 }
 
+pub enum SubscriptionEdit {
+    Enable,
+    Add(String),
+    RotateLink,
+}
+
+type ScopedBundles = BTreeMap<String, (ClientBundle, Option<ClientBundle>)>;
+
+fn deployment_core_binary(root: &Path, core: Core, isolated: bool) -> Option<PathBuf> {
+    if isolated {
+        let binary = core.binary(root);
+        binary.is_file().then_some(binary)
+    } else {
+        host_state::resolve_core_binary(root, core.name())
+    }
+}
+
+fn edit_scoped_tokens(
+    secrets: &mut Secrets,
+    config: &Config,
+    revocations: &Revocations,
+    edit: Option<SubscriptionEdit>,
+) -> Result<(), ApplyError> {
+    match edit {
+        Some(SubscriptionEdit::Add(name)) => {
+            let name = name.trim();
+            if name.is_empty()
+                || name.chars().any(char::is_control)
+                || secrets.tokens.iter().any(|token| token.name == name)
+            {
+                return Err(ApplyError::System("凭据名称无效或已存在".into()));
+            }
+            secrets.tokens.push(SubscriptionToken {
+                name: name.to_owned(),
+                token: random_urlsafe(32)?,
+                created_at: chrono::Utc::now().timestamp(),
+                node_credentials: Some(SubscriptionNodeCredentials::generate(config)?),
+            });
+        }
+        Some(SubscriptionEdit::RotateLink) => {
+            let default = secrets
+                .tokens
+                .iter_mut()
+                .find(|token| {
+                    token
+                        .node_credentials
+                        .as_ref()
+                        .is_some_and(|credentials| revocations.status(&credentials.id).is_none())
+                })
+                .ok_or_else(|| ApplyError::System("当前没有有效的订阅凭据".into()))?;
+            default.token = random_urlsafe(32)?;
+            default.created_at = chrono::Utc::now().timestamp();
+        }
+        Some(SubscriptionEdit::Enable) | None => {}
+    }
+    for token in &mut secrets.tokens {
+        match &mut token.node_credentials {
+            Some(credentials) if revocations.status(&credentials.id).is_none() => {
+                credentials.ensure_argo_identities(config)?
+            }
+            Some(_) => {}
+            None => token.node_credentials = Some(SubscriptionNodeCredentials::generate(config)?),
+        }
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for credentials in secrets
+        .tokens
+        .iter()
+        .filter_map(|token| token.node_credentials.as_ref())
+    {
+        if !store::is_subscription_id(&credentials.id) || !ids.insert(credentials.id.as_str()) {
+            return Err(ApplyError::System("独立节点凭据标识无效或重复".into()));
+        }
+    }
+    Ok(())
+}
+
+pub fn edit_subscriptions(root: &Path, edit: SubscriptionEdit) -> Result<(), ApplyError> {
+    apply_with_keys(
+        root,
+        DeploymentInput {
+            subscription_edit: Some(edit),
+            ..DeploymentInput::default()
+        },
+        &LiveHostOps,
+        None,
+    )?;
+    Ok(())
+}
+
 pub fn rotate_node_keys(root: &Path) -> Result<ApplyReport, ApplyError> {
     apply_with_keys(
         root,
@@ -316,6 +410,7 @@ pub fn apply_inputs(
 #[derive(Default)]
 struct DeploymentInput<'a> {
     rotate_keys: bool,
+    subscription_edit: Option<SubscriptionEdit>,
     candidate: Option<Config>,
     revision: Option<&'a str>,
     argo_ips: Option<&'a str>,
@@ -521,16 +616,18 @@ fn strip_hy2_hooks(unit_text: &str) -> String {
         .join("\n")
 }
 
-fn render_xray_unit(root: &Path) -> String {
-    let xray_bin = host_state::resolve_core_unit_exec_path(root, "xray");
+fn render_xray_unit(root: &Path, isolated: bool) -> String {
+    let (xray_bin, config_path, credential_hooks) = core_unit_settings(root, Core::Xray, isolated);
     let asset_dir = host_state::resolve_xray_asset_unit_path(root);
     UNIT_XRAY
         .replace("{{XRAY_BIN}}", &xray_bin)
         .replace("{{XRAY_ASSET_DIR}}", &asset_dir)
+        .replace("{{CORE_CONFIG}}", &config_path)
+        .replace("{{CREDENTIAL_HOOKS}}", &credential_hooks)
 }
 
-fn render_singbox_unit(root: &Path, config: &Config) -> String {
-    let sb_bin = host_state::resolve_core_unit_exec_path(root, "sing-box");
+fn render_singbox_unit(root: &Path, config: &Config, isolated: bool) -> String {
+    let (sb_bin, config_path, credential_hooks) = core_unit_settings(root, Core::SingBox, isolated);
     let hop_hooks = if config.nodes.hysteria2_hop.enabled
         && let Ok(Some((start, end))) = config.parse_hop_range()
     {
@@ -545,6 +642,33 @@ fn render_singbox_unit(root: &Path, config: &Config) -> String {
     UNIT_SINGBOX
         .replace("{{HY2_HOOKS}}", &hop_hooks)
         .replace("{{SINGBOX_BIN}}", &sb_bin)
+        .replace("{{CORE_CONFIG}}", &config_path)
+        .replace("{{CREDENTIAL_HOOKS}}", &credential_hooks)
+}
+
+fn core_unit_settings(root: &Path, core: Core, isolated: bool) -> (String, String, String) {
+    if !isolated {
+        return (
+            host_state::resolve_core_unit_exec_path(root, core.name()),
+            format!("/etc/vps-sub-meter/{}/config.json", core.name()),
+            String::new(),
+        );
+    }
+    let dir = core.runtime_name();
+    let mut hooks = format!(
+        "RuntimeDirectory={dir}\nRuntimeDirectoryMode=0700\nExecStartPre=/usr/local/bin/vps-sub-meter token prepare-core {}\n",
+        core.name()
+    );
+    if matches!(core, Core::SingBox) {
+        hooks.push_str(&format!(
+            "Environment=VSM_CREDENTIAL_SOCKET=/run/{dir}/control.sock\n"
+        ));
+    }
+    (
+        format!("/{}/{}", revocation::CORE_DIR, core.name()),
+        format!("/run/{dir}/config.json"),
+        hooks,
+    )
 }
 
 pub(crate) fn serve_listener_or_tls_changed(old: Option<&Config>, new: &Config) -> bool {
@@ -611,6 +735,7 @@ fn apply_with_keys(
 ) -> Result<ApplyReport, ApplyError> {
     let DeploymentInput {
         rotate_keys,
+        subscription_edit,
         candidate,
         revision,
         argo_ips,
@@ -631,6 +756,12 @@ fn apply_with_keys(
     let old_config = store::applied_config(root)?;
     let (config, previous_config) = match candidate {
         Some(config) => (config, Some(backup(root, CONFIG_REL, 0o640)?)),
+        None if subscription_edit.is_some() => (
+            old_config
+                .clone()
+                .ok_or_else(|| ApplyError::System("请先应用节点配置".into()))?,
+            None,
+        ),
         None => (Config::load(root)?, None),
     };
     config.validate()?;
@@ -644,19 +775,64 @@ fn apply_with_keys(
         ));
     }
 
-    let xray_bin = host_state::resolve_core_binary(root, "xray");
-    let sb_bin = host_state::resolve_core_binary(root, "sing-box");
-
     let previous = Secrets::load_or_default(root)?;
     let mut secrets = if rotate_keys {
         Secrets {
             tokens: previous.tokens.clone(),
+            isolated_subscriptions: previous.isolated_subscriptions,
             ..Secrets::default()
         }
     } else {
         previous.clone()
     };
+    let enable_isolation = matches!(&subscription_edit, Some(SubscriptionEdit::Enable));
+    if enable_isolation && !secrets.isolated_subscriptions {
+        Revocations::initialize(root)?;
+        secrets.isolated_subscriptions = true;
+    }
+    let isolated = secrets.isolated_subscriptions;
+    let revocations = if isolated {
+        if !revocation::supported(&config) {
+            return Err(ApplyError::System(
+                "独立节点凭据仅支持 Xray VLESS 的 Argo 入站".into(),
+            ));
+        }
+        let state = Revocations::load(root)?;
+        if state.has_pending() {
+            return Err(ApplyError::System(
+                "有待完成的订阅吊销，请重试该操作后再应用配置".into(),
+            ));
+        }
+        state
+    } else {
+        Revocations::default()
+    };
+    let xray_bin = deployment_core_binary(root, Core::Xray, isolated);
+    let sb_bin = deployment_core_binary(root, Core::SingBox, isolated);
+    if isolated
+        && live
+        && ((config.any_xray_enabled() && xray_bin.is_none())
+            || (config.any_singbox_enabled() && sb_bin.is_none()))
+    {
+        return Err(ApplyError::System(
+            "缺少对应的精确断连内核，请先安装受签名校验的可吊销内核包".into(),
+        ));
+    }
+    if rotate_keys && isolated {
+        for token in &mut secrets.tokens {
+            if let Some(credentials) = &token.node_credentials
+                && revocations.status(&credentials.id).is_none()
+            {
+                token.node_credentials = Some(SubscriptionNodeCredentials::generate(&config)?);
+            }
+        }
+    }
     secrets.ensure_populated(&config, xray_bin.as_deref())?;
+    if isolated {
+        edit_scoped_tokens(&mut secrets, &config, &revocations, subscription_edit)?;
+    } else if subscription_edit.is_some() {
+        return Err(ApplyError::System("请先启用独立节点凭据".into()));
+    }
 
     let preferred = config.argo.enabled.then(|| match argo_ips {
         Some(text) => render::client::parse_argo_preferred_entries(text),
@@ -665,8 +841,49 @@ fn apply_with_keys(
     let templates = render::client::ClientTemplates::load(root);
     let fingerprint =
         fingerprint_with_argo_entries(root, &config, preferred.as_deref(), &templates);
-    let compiled =
-        render::compile_deployment(root, root, &config, &secrets, preferred, &templates)?;
+    let mut compiled =
+        render::compile_deployment(root, root, &config, &secrets, preferred.clone(), &templates)?;
+    let scoped_identities: Option<Vec<_>> = isolated.then(|| {
+        secrets
+            .tokens
+            .iter()
+            .filter_map(|token| token.node_credentials.as_ref())
+            .filter(|credentials| revocations.status(&credentials.id).is_none())
+            .cloned()
+            .collect()
+    });
+    let scoped = if let Some(identities) = &scoped_identities {
+        let (xray, singbox) = render::compile_subscription_servers(
+            &config,
+            &secrets,
+            &render::cert_paths(root, &config),
+            identities,
+        )?;
+        compiled.xray_server = xray
+            .map(|doc| revocation::configure_xray(root, &doc))
+            .transpose()?;
+        compiled.singbox_server = singbox;
+        Some(
+            identities
+                .iter()
+                .map(|credentials| {
+                    Ok((
+                        credentials.id.clone(),
+                        render::compile_subscription_clients_with_templates(
+                            root,
+                            &config,
+                            &secrets,
+                            credentials,
+                            preferred.as_deref(),
+                            &templates,
+                        )?,
+                    ))
+                })
+                .collect::<Result<ScopedBundles, render::CompileError>>()?,
+        )
+    } else {
+        None
+    };
 
     let manage_services = live || ops.manage_in_sandbox();
     let live_certs = render::cert_paths(root, &config);
@@ -684,14 +901,27 @@ fn apply_with_keys(
             )
             .map_err(|error| ApplyError::System(format!("订阅 TLS 无法加载外部证书: {error}")))?;
         }
-        let xray = render::server::compile_xray_server(&config, &secrets, &paths)?;
-        let singbox = render::server::compile_singbox_server(&config, &secrets, &paths)?;
+        let (xray, singbox) = if let Some(identities) = &scoped_identities {
+            let (xray, singbox) =
+                render::compile_subscription_servers(&config, &secrets, &paths, identities)?;
+            (
+                xray.map(|doc| revocation::configure_xray(root, &doc))
+                    .transpose()?,
+                singbox,
+            )
+        } else {
+            (
+                render::server::compile_xray_server(&config, &secrets, &paths)?,
+                render::server::compile_singbox_server(&config, &secrets, &paths)?,
+            )
+        };
         preflight_kernels(
             root,
             xray.as_deref(),
             singbox.as_deref(),
             xray_bin.as_deref(),
             sb_bin.as_deref(),
+            isolated,
         )?;
         Some((dir, paths))
     } else {
@@ -701,6 +931,7 @@ fn apply_with_keys(
             compiled.singbox_server.as_deref(),
             xray_bin.as_deref(),
             sb_bin.as_deref(),
+            isolated,
         )?;
         None
     };
@@ -817,21 +1048,24 @@ fn apply_with_keys(
     let previous_generation = store::current_generation(root)?;
     let reuse_generation = previous_generation
         .as_ref()
-        .is_some_and(|meta| generation_matches(root, meta, &compiled));
+        .is_some_and(|meta| match &scoped {
+            Some(bundles) => scoped_generation_matches(root, meta, bundles, &compiled),
+            None => generation_matches(root, meta, &compiled),
+        });
     let gen_id = if reuse_generation {
         previous_generation.as_ref().unwrap().id.clone()
     } else {
         random_hex(12)?
     };
     let gen_dir = root.join(VAR_DIR).join("generations").join(&gen_id);
-    let files = if reuse_generation {
+    let files = if reuse_generation || isolated {
         bundle_filenames(&compiled.clients)
     } else {
         write_client_bundle(&gen_dir, &compiled.clients)?
     };
     let (argo_nodes, argo_files) = match &compiled.argo_clients {
         Some(argo) => {
-            let af = if reuse_generation {
+            let af = if reuse_generation || isolated {
                 bundle_filenames(argo)
             } else {
                 write_client_bundle(&gen_dir.join("argo"), argo)?
@@ -840,9 +1074,24 @@ fn apply_with_keys(
         }
         None => (Vec::new(), Vec::new()),
     };
+    if let Some(bundles) = &scoped
+        && !reuse_generation
+    {
+        let subscriptions = gen_dir.join("subscriptions");
+        store::ensure_dir_mode(&gen_dir, 0o750)?;
+        store::ensure_dir_mode(&subscriptions, 0o750)?;
+        for (id, (direct, argo)) in bundles {
+            let path = subscriptions.join(id);
+            write_client_bundle(&path, direct)?;
+            if let Some(argo) = argo {
+                write_client_bundle(&path.join("argo"), argo)?;
+            }
+        }
+    }
 
     let meta = GenerationMeta {
         id: gen_id.clone(),
+        isolated_subscriptions: isolated,
         files,
         direct_nodes: compiled.clients.direct_node_names.clone(),
         singbox_nodes: compiled.clients.singbox_node_names.clone(),
@@ -1062,9 +1311,10 @@ fn execute_differential_commit(
     let sb_json_changed =
         backups[4].bytes.as_deref() != compiled.singbox_server.as_deref().map(str::as_bytes);
     let vsm_unit_changed = backups[5].bytes.as_deref() != Some(UNIT_VSM.as_bytes());
-    let xray_unit_next = render_xray_unit(root);
+    let isolated = secrets.isolated_subscriptions;
+    let xray_unit_next = render_xray_unit(root, isolated);
     let xray_unit_changed = backups[6].bytes.as_deref() != Some(xray_unit_next.as_bytes());
-    let sb_unit_next = render_singbox_unit(root, config);
+    let sb_unit_next = render_singbox_unit(root, config, isolated);
     let sb_unit_non_hy2_changed = backups[7]
         .bytes
         .as_deref()
@@ -1102,12 +1352,35 @@ fn execute_differential_commit(
     if secrets != previous_secrets {
         secrets.save(root)?;
     }
-    let auth = ServeAuth {
-        token_sha256: secrets
+    let auth = if secrets.isolated_subscriptions {
+        let revocations = Revocations::load(root)?;
+        let scoped_tokens = secrets
             .tokens
             .iter()
-            .map(|t| store::hash_token(&t.token))
-            .collect(),
+            .filter_map(|t| {
+                let identity = t.node_credentials.as_ref()?;
+                revocations
+                    .status(&identity.id)
+                    .is_none()
+                    .then(|| store::ScopedToken {
+                        token_sha256: store::hash_token(&t.token),
+                        subscription_id: identity.id.clone(),
+                    })
+            })
+            .collect();
+        ServeAuth {
+            token_sha256: Vec::new(),
+            scoped_tokens: Some(scoped_tokens),
+        }
+    } else {
+        ServeAuth {
+            token_sha256: secrets
+                .tokens
+                .iter()
+                .map(|t| store::hash_token(&t.token))
+                .collect(),
+            scoped_tokens: None,
+        }
     };
     store::write_serve_auth(root, &auth)?;
 
@@ -1119,7 +1392,7 @@ fn execute_differential_commit(
         store::ensure_dir_mode(&root.join("etc/vps-sub-meter/sing-box"), 0o750)?;
         write_if_changed(&root.join(SINGBOX_CONFIG_REL), doc.as_bytes(), 0o640)?;
     }
-    write_systemd_units(root, config)?;
+    write_systemd_units_for_credentials(root, config, isolated)?;
     if let Some(argo) = argo {
         write_if_changed(&root.join(ARGO_TOKEN_REL), &argo.token, 0o600)?;
         write_if_changed(&root.join(ARGO_INGRESS_REL), &argo.ingress, 0o600)?;
@@ -1198,7 +1471,7 @@ fn execute_differential_commit(
         root,
         xray,
         compiled.xray_server.is_some(),
-        "xray",
+        deployment_core_binary(root, Core::Xray, isolated),
         xray_json_changed
             || xray_unit_changed
             || (external_cert_changed
@@ -1209,7 +1482,7 @@ fn execute_differential_commit(
         root,
         singbox,
         compiled.singbox_server.is_some(),
-        "sing-box",
+        deployment_core_binary(root, Core::SingBox, isolated),
         sb_json_changed
             || sb_unit_non_hy2_changed
             || (external_cert_changed
@@ -1228,6 +1501,9 @@ fn execute_differential_commit(
                 .collect();
             ops.verify_core_ready(unit, &expected)?;
         }
+    }
+    if isolated && ops.is_live() && root == Path::new("/") {
+        revocation::verify_controls(root, config).map_err(ApplyError::System)?;
     }
 
     if config.manages_acme() {
@@ -1273,7 +1549,7 @@ fn reconcile_core_unit(
     root: &Path,
     snapshot: &mut UnitSnapshot,
     enabled: bool,
-    core: &str,
+    binary: Option<PathBuf>,
     config_or_unit_changed: bool,
 ) -> Result<bool, ApplyError> {
     let unit = snapshot.unit;
@@ -1284,7 +1560,7 @@ fn reconcile_core_unit(
         let active = ops.is_active(unit);
         let replaced_binary = ops
             .main_pid(unit)
-            .zip(host_state::resolve_core_binary(root, core))
+            .zip(binary)
             .is_some_and(|(pid, binary)| !ops.core_binary_is_current(pid, &binary));
         if config_or_unit_changed || replaced_binary || !active {
             snapshot.switch(ops, &[if active { "restart" } else { "start" }])?;
@@ -1302,6 +1578,7 @@ fn preflight_kernels(
     singbox: Option<&str>,
     xray_bin: Option<&Path>,
     sb_bin: Option<&Path>,
+    isolated: bool,
 ) -> Result<(), ApplyError> {
     let require = root == Path::new("/");
     let asset_dir = if require {
@@ -1328,7 +1605,11 @@ fn preflight_kernels(
             Some(bin) => {
                 if require {
                     let user = if is_xray { "xray" } else { "sing-box" };
-                    let exec_path = host_state::resolve_core_unit_exec_path(root, user);
+                    let exec_path = if isolated {
+                        format!("/{}/{}", revocation::CORE_DIR, user)
+                    } else {
+                        host_state::resolve_core_unit_exec_path(root, user)
+                    };
                     if Path::new(&exec_path) != bin {
                         return Err(ApplyError::System(format!(
                             "登记的 {user} 服务二进制不可用: {exec_path}"
@@ -1394,20 +1675,54 @@ pub(crate) fn generation_matches(
     meta: &GenerationMeta,
     compiled: &CompiledDeployment,
 ) -> bool {
-    fn matches_bundle(dir: &Path, bundle: &ClientBundle, files: &[String]) -> bool {
-        bundle_filenames(bundle) == files
-            && bundle.artifacts().all(|(format, body)| {
-                store::read_no_follow(&dir.join(format.filename))
-                    .is_ok_and(|bytes| bytes == body.as_bytes())
-            })
-    }
-
     let dir = root.join(VAR_DIR).join("generations").join(&meta.id);
-    matches_bundle(&dir, &compiled.clients, &meta.files)
+    !meta.isolated_subscriptions
+        && matches_bundle(&dir, &compiled.clients, &meta.files)
         && match &compiled.argo_clients {
             Some(argo) => matches_bundle(&dir.join("argo"), argo, &meta.argo_files),
             None => meta.argo_files.is_empty(),
         }
+}
+
+fn matches_bundle(dir: &Path, bundle: &ClientBundle, files: &[String]) -> bool {
+    bundle_filenames(bundle) == files
+        && bundle.artifacts().all(|(format, body)| {
+            store::read_no_follow(&dir.join(format.filename))
+                .is_ok_and(|bytes| bytes == body.as_bytes())
+        })
+}
+
+fn scoped_generation_matches(
+    root: &Path,
+    meta: &GenerationMeta,
+    bundles: &ScopedBundles,
+    compiled: &CompiledDeployment,
+) -> bool {
+    if !meta.isolated_subscriptions
+        || meta.files != bundle_filenames(&compiled.clients)
+        || meta.argo_files
+            != compiled
+                .argo_clients
+                .as_ref()
+                .map_or_else(Vec::new, bundle_filenames)
+    {
+        return false;
+    }
+    let dir = root
+        .join(VAR_DIR)
+        .join("generations")
+        .join(&meta.id)
+        .join("subscriptions");
+    if fs::read_dir(&dir).map_or(true, |entries| entries.count() != bundles.len()) {
+        return false;
+    }
+    bundles.iter().all(|(id, (direct, argo))| {
+        let path = dir.join(id);
+        matches_bundle(&path, direct, &meta.files)
+            && argo
+                .as_ref()
+                .is_none_or(|argo| matches_bundle(&path.join("argo"), argo, &meta.argo_files))
+    })
 }
 
 fn write_if_changed(path: &Path, contents: &[u8], mode: u32) -> std::io::Result<()> {
@@ -1425,6 +1740,7 @@ pub fn update_tokens(
     let mut secrets = Secrets::load_or_default(root)?;
     let mut auth = store::read_serve_auth(root)
         .map_err(|e| ApplyError::System(format!("serve-auth.json 不可用: {e}")))?;
+    require_shared_subscription_credentials(root, &secrets)?;
     update(&mut secrets.tokens).map_err(ApplyError::System)?;
     auth.token_sha256 = secrets
         .tokens
@@ -1436,6 +1752,23 @@ pub fn update_tokens(
     secrets.save(root)?;
     store::write_serve_auth(root, &auth)
         .map_err(|error| restore_files(&[previous], ApplyError::Io(error)))
+}
+
+// These deployment paths restart cores or only update the HTTP authorization
+// file. They cannot apply changes to an isolated proxy credential safely.
+fn require_shared_subscription_credentials(
+    root: &Path,
+    secrets: &Secrets,
+) -> Result<(), ApplyError> {
+    if secrets.isolated_subscriptions
+        || secrets.tokens.iter().any(|t| t.node_credentials.is_some())
+        || store::read_serve_auth(root).is_ok_and(|auth| auth.scoped_tokens.is_some())
+    {
+        return Err(ApplyError::System(
+            "独立节点凭据需要支持会话吊销的内核控制接口".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1494,6 +1827,15 @@ fn restore_backups(backups: &[FileBackup]) -> Result<(), String> {
 }
 
 pub fn write_systemd_units(root: &Path, config: &Config) -> Result<(), ApplyError> {
+    let isolated = Secrets::load_or_default(root)?.isolated_subscriptions;
+    write_systemd_units_for_credentials(root, config, isolated)
+}
+
+fn write_systemd_units_for_credentials(
+    root: &Path,
+    config: &Config,
+    isolated: bool,
+) -> Result<(), ApplyError> {
     let unit_dir = root.join("etc/systemd/system");
     fs::create_dir_all(&unit_dir)?;
 
@@ -1502,14 +1844,14 @@ pub fn write_systemd_units(root: &Path, config: &Config) -> Result<(), ApplyErro
         UNIT_VSM.as_bytes(),
         0o644,
     )?;
-    let xray_unit = render_xray_unit(root);
+    let xray_unit = render_xray_unit(root, isolated);
     store::write_atomic(
         &unit_dir.join("vps-sub-meter-xray.service"),
         xray_unit.as_bytes(),
         0o644,
     )?;
 
-    let sb_unit = render_singbox_unit(root, config);
+    let sb_unit = render_singbox_unit(root, config, isolated);
     store::write_atomic(
         &unit_dir.join("vps-sub-meter-singbox.service"),
         sb_unit.as_bytes(),
@@ -1539,6 +1881,7 @@ fn fix_runtime_permissions() -> Result<(), ApplyError> {
         (lib.to_owned(), 0o755),
         (lib.join("defaults"), 0o755),
         (lib.join("bin"), 0o755),
+        (lib.join("revocable"), 0o755),
         (lib.join("share"), 0o755),
         (lib.join("share/xray"), 0o755),
         (lib.join("share/xray/geoip.dat"), 0o644),
@@ -2505,5 +2848,124 @@ mod tests {
         assert_eq!(rep.singbox_nodes, 3);
         assert!(!sb_dir.path().join(XRAY_CONFIG_REL).exists());
         assert!(sb_dir.path().join(SINGBOX_CONFIG_REL).exists());
+    }
+
+    #[test]
+    fn isolated_subscription_lifecycle_and_key_rotation_respects_revocations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = Config {
+            domain: "sub.example.com".into(),
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        cfg.nodes.vless_reality_pqc.enabled = false;
+        cfg.nodes.vless_xhttp_pqc.enabled = false;
+        cfg.argo.enabled = true;
+        cfg.argo.tunnel_domain = "tunnel.example.com".into();
+        cfg.argo.sub_domain = "argo.example.com".into();
+        cfg.save(root).unwrap();
+        crate::test_secrets::fixture(&cfg).save(root).unwrap();
+
+        apply_all(root).unwrap();
+        edit_subscriptions(root, SubscriptionEdit::Enable).unwrap();
+        edit_subscriptions(root, SubscriptionEdit::Add("phone".into())).unwrap();
+
+        let sec = Secrets::load_or_default(root).unwrap();
+        assert!(sec.isolated_subscriptions);
+        assert_eq!(sec.tokens.len(), 2);
+        let default_creds = sec.tokens[0].node_credentials.as_ref().unwrap().clone();
+        let phone_creds = sec.tokens[1].node_credentials.as_ref().unwrap().clone();
+        assert_ne!(default_creds.id, phone_creds.id);
+        assert_ne!(default_creds.reality_uuid, phone_creds.reality_uuid);
+        assert_ne!(default_creds.anytls_password, phone_creds.anytls_password);
+
+        // Shared update_tokens path must be blocked once isolated mode is active.
+        assert!(update_tokens(root, |_| Ok(())).is_err());
+
+        let auth = store::read_serve_auth(root).unwrap();
+        assert!(auth.token_sha256.is_empty());
+        let scoped = auth.scoped_tokens.as_ref().unwrap();
+        assert_eq!(scoped.len(), 2);
+
+        let meta = store::current_generation(root).unwrap().unwrap();
+        assert!(meta.isolated_subscriptions);
+        let sub_dir = root
+            .join(VAR_DIR)
+            .join("generations")
+            .join(&meta.id)
+            .join("subscriptions");
+        assert!(sub_dir.join(&default_creds.id).join("clash.yaml").is_file());
+        assert!(
+            sub_dir
+                .join(&phone_creds.id)
+                .join("argo/clash.yaml")
+                .is_file()
+        );
+
+        let xray_unit =
+            fs::read_to_string(root.join("etc/systemd/system/vps-sub-meter-xray.service")).unwrap();
+        assert!(xray_unit.contains("RuntimeDirectory=vsm-xray-credential"));
+        assert!(xray_unit.contains("token prepare-core xray"));
+        assert!(xray_unit.contains("/usr/local/lib/vps-sub-meter/revocable/xray"));
+
+        let sb_unit =
+            fs::read_to_string(root.join("etc/systemd/system/vps-sub-meter-singbox.service"))
+                .unwrap();
+        assert!(
+            sb_unit.contains("VSM_CREDENTIAL_SOCKET=/run/vsm-sing-box-credential/control.sock")
+        );
+        assert!(sb_unit.contains("token prepare-core sing-box"));
+
+        // Rotate subscription link for default; node credentials stay identical.
+        let old_link_token = sec.tokens[0].token.clone();
+        edit_subscriptions(root, SubscriptionEdit::RotateLink).unwrap();
+        let after_link = Secrets::load_or_default(root).unwrap();
+        assert_ne!(after_link.tokens[0].token, old_link_token);
+        assert_eq!(
+            after_link.tokens[0].node_credentials.as_ref().unwrap().id,
+            default_creds.id
+        );
+
+        // Mark default as pending revocation -> apply_all must refuse until drain completes.
+        let rev_path = root.join(VAR_DIR).join("subscription-revocations.json");
+        fs::write(
+            &rev_path,
+            format!(r#"{{"credentials":{{"{}":"pending"}}}}"#, default_creds.id),
+        )
+        .unwrap();
+        assert!(apply_all(root).is_err());
+
+        // Complete revocation -> rotate_node_keys rotates only active "phone", never reviving "default".
+        fs::write(
+            &rev_path,
+            format!(r#"{{"credentials":{{"{}":"complete"}}}}"#, default_creds.id),
+        )
+        .unwrap();
+        rotate_node_keys(root).unwrap();
+
+        let after_rot = Secrets::load_or_default(root).unwrap();
+        assert_eq!(
+            after_rot.tokens[0].node_credentials.as_ref().unwrap().id,
+            default_creds.id
+        );
+        let new_phone_creds = after_rot.tokens[1].node_credentials.as_ref().unwrap();
+        assert_ne!(new_phone_creds.id, phone_creds.id);
+        assert_ne!(new_phone_creds.anytls_password, phone_creds.anytls_password);
+        assert_ne!(
+            new_phone_creds.argo_uuids["argo-vless"],
+            phone_creds.argo_uuids["argo-vless"]
+        );
+
+        let xray_cfg = fs::read_to_string(root.join(XRAY_CONFIG_REL)).unwrap();
+        assert!(!xray_cfg.contains(&default_creds.id));
+        assert!(!xray_cfg.contains(&default_creds.argo_uuids["argo-vless"]));
+        assert!(xray_cfg.contains(&new_phone_creds.id));
+        assert!(xray_cfg.contains(&new_phone_creds.argo_uuids["argo-vless"]));
+
+        let auth_after = store::read_serve_auth(root).unwrap();
+        let scoped_after = auth_after.scoped_tokens.unwrap();
+        assert_eq!(scoped_after.len(), 1);
+        assert_eq!(scoped_after[0].subscription_id, new_phone_creds.id);
     }
 }

@@ -619,8 +619,22 @@ print("\x1f".join(str(x).replace("\x1f", " ") for x in [
       if [[ -r $core_helper ]]; then . "$core_helper"; fi
     fi
     if declare -F vsm_version_label >/dev/null; then
-      xray_ver=$(vsm_version_label xray vps-sub-meter-xray.service "$(vsm_installed_core / xray || true)")
-      sb_ver=$(vsm_version_label sing-box vps-sub-meter-singbox.service "$(vsm_installed_core / sing-box || true)")
+      local xray_bin='' sb_bin='' token_isolated=false
+      if [[ -x /usr/local/bin/vps-sub-meter ]]; then
+        token_isolated=$(/usr/local/bin/vps-sub-meter --root / token status 2>/dev/null | jq -r '.isolated // false' 2>/dev/null || printf 'false')
+      fi
+      if [[ $token_isolated == true && -x /usr/local/lib/vps-sub-meter/revocable/xray ]]; then
+        xray_bin=/usr/local/lib/vps-sub-meter/revocable/xray
+      else
+        xray_bin=$(vsm_installed_core / xray || true)
+      fi
+      if [[ $token_isolated == true && -x /usr/local/lib/vps-sub-meter/revocable/sing-box ]]; then
+        sb_bin=/usr/local/lib/vps-sub-meter/revocable/sing-box
+      else
+        sb_bin=$(vsm_installed_core / sing-box || true)
+      fi
+      xray_ver=$(vsm_version_label xray vps-sub-meter-xray.service "$xray_bin")
+      sb_ver=$(vsm_version_label sing-box vps-sub-meter-singbox.service "$sb_bin")
     fi
     vsm_st=$(check_svc_state vps-sub-meter.service)
     xray_st=$(check_svc_state vps-sub-meter-xray.service)
@@ -832,6 +846,32 @@ else
     curl --fail --location --silent --show-error "$bundle_url" >"$WORK_DIR/bundle.tar.gz"
     printf '%s  %s\n' "$bundle_sha" "$WORK_DIR/bundle.tar.gz" | sha256sum --check --status
     tar -xzf "$WORK_DIR/bundle.tar.gz" -C "$WORK_DIR"
+  fi
+  if ((!TEMPLATES_ONLY)); then
+    need_revocable=0
+    if [[ -d /usr/local/lib/vps-sub-meter/revocable ]]; then
+      need_revocable=1
+    elif [[ -x /usr/local/bin/vps-sub-meter ]] \
+      && [[ $(/usr/local/bin/vps-sub-meter --root / token status 2>/dev/null | jq -r '.isolated // false' 2>/dev/null || printf 'false') == true ]]; then
+      need_revocable=1
+    fi
+    if ((need_revocable)); then
+      rev_url=$(jq -r '.revocable_cores.url // empty' "$WORK_DIR/manifest.json")
+      rev_sha=$(jq -r '.revocable_cores.sha256 // empty' "$WORK_DIR/manifest.json")
+      if [[ -z $rev_url || ! $rev_sha =~ ^[a-f0-9]{64}$ ]]; then
+        echo "此发行包缺少可吊销内核工件，无法安全升级已安装的可吊销内核。" >&2
+        exit 2
+      fi
+      curl --fail --location --silent --show-error "$rev_url" >"$WORK_DIR/revocable-cores.tar.gz"
+      printf '%s  %s\n' "$rev_sha" "$WORK_DIR/revocable-cores.tar.gz" | sha256sum --check --status
+      [[ $(tar -tzf "$WORK_DIR/revocable-cores.tar.gz" | LC_ALL=C sort) == $'sing-box\nxray' ]] || exit 2
+      mkdir -p "$WORK_DIR/revocable"
+      tar -xzf "$WORK_DIR/revocable-cores.tar.gz" -C "$WORK_DIR/revocable"
+      for rev_core in xray sing-box; do
+        check_release_binary_arch "$WORK_DIR/revocable/$rev_core" "$arch"
+        chmod 0755 "$WORK_DIR/revocable/$rev_core"
+      done
+    fi
   fi
   STAGE_DIR="$WORK_DIR"
 fi

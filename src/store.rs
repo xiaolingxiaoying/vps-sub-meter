@@ -39,6 +39,8 @@ pub struct CertRenewStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GenerationMeta {
     pub id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated_subscriptions: bool,
     pub files: Vec<String>,
     pub direct_nodes: Vec<String>,
     pub singbox_nodes: Vec<String>,
@@ -88,6 +90,51 @@ impl PublishedProfile {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ServeAuth {
     pub token_sha256: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped_tokens: Option<Vec<ScopedToken>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ScopedToken {
+    pub token_sha256: String,
+    pub subscription_id: String,
+}
+
+#[derive(Clone, Copy)]
+pub enum AuthorizedSubscription<'a> {
+    Shared,
+    Isolated(&'a str),
+}
+
+impl ServeAuth {
+    pub fn authorize(&self, token: &str) -> Option<AuthorizedSubscription<'_>> {
+        if token.is_empty() || token.len() > 128 {
+            return None;
+        }
+        let hash = hash_token(token);
+        match &self.scoped_tokens {
+            Some(scoped) => {
+                let mut subscription_id = None;
+                for entry in scoped {
+                    if hash_eq(&entry.token_sha256, &hash) {
+                        if !is_subscription_id(&entry.subscription_id) || subscription_id.is_some()
+                        {
+                            return None;
+                        }
+                        subscription_id = Some(entry.subscription_id.as_str());
+                    }
+                }
+                subscription_id.map(AuthorizedSubscription::Isolated)
+            }
+            None => self
+                .token_sha256
+                .iter()
+                .fold(false, |matched, expected| {
+                    matched | hash_eq(expected, &hash)
+                })
+                .then_some(AuthorizedSubscription::Shared),
+        }
+    }
 }
 
 pub fn open_no_follow(path: &Path) -> io::Result<File> {
@@ -396,6 +443,16 @@ pub fn read_generation_file(
     argo: bool,
     name: &str,
 ) -> io::Result<Option<String>> {
+    read_subscription_file(root, gen_id, AuthorizedSubscription::Shared, argo, name)
+}
+
+pub fn read_subscription_file(
+    root: &Path,
+    gen_id: &str,
+    subscription: AuthorizedSubscription<'_>,
+    argo: bool,
+    name: &str,
+) -> io::Result<Option<String>> {
     if !gen_id.bytes().all(|b| b.is_ascii_hexdigit())
         || name.contains('/')
         || name.contains('\\')
@@ -404,6 +461,12 @@ pub fn read_generation_file(
         return Ok(None);
     }
     let mut path = root.join(VAR_DIR).join("generations").join(gen_id);
+    if let AuthorizedSubscription::Isolated(id) = subscription {
+        if !is_subscription_id(id) {
+            return Ok(None);
+        }
+        path = path.join("subscriptions").join(id);
+    }
     if argo {
         path = path.join("argo");
     }
@@ -413,6 +476,13 @@ pub fn read_generation_file(
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+pub(crate) fn is_subscription_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub fn read_cert_renew_status(root: &Path) -> Option<CertRenewStatus> {
@@ -463,20 +533,17 @@ pub fn constant_time_hash_match(hashes: &[String], candidate_token: &str) -> boo
     if candidate_token.is_empty() || candidate_token.len() > 128 {
         return false;
     }
-    let cand_hex = hash_token(candidate_token);
-    let cand_bytes = cand_hex.as_bytes();
-    let mut matched = 0u8;
-    for expected in hashes {
-        if expected.len() != cand_bytes.len() {
-            continue;
-        }
-        let mut diff = 0u8;
-        for (a, b) in expected.as_bytes().iter().zip(cand_bytes.iter()) {
-            diff |= a ^ b;
-        }
-        if diff == 0 {
-            matched = 1;
-        }
-    }
-    matched == 1
+    let hash = hash_token(candidate_token);
+    hashes.iter().fold(false, |matched, expected| {
+        matched | hash_eq(expected, &hash)
+    })
+}
+
+fn hash_eq(expected: &str, hash: &str) -> bool {
+    expected.len() == hash.len()
+        && expected
+            .bytes()
+            .zip(hash.bytes())
+            .fold(0, |diff, (a, b)| diff | (a ^ b))
+            == 0
 }

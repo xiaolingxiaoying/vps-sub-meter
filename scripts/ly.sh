@@ -775,9 +775,20 @@ collect_core_and_versions() {
   fi
   CUR_VSM_VER=$(normalize_ver "$vsm_ver")
 
-  local xray_bin sb_bin cf_bin
-  xray_bin=$(vsm_installed_core "$root" xray || true)
-  sb_bin=$(vsm_installed_core "$root" sing-box || true)
+  local xray_bin sb_bin cf_bin token_isolated=false
+  if [[ -x $prefix/usr/local/bin/vps-sub-meter ]]; then
+    token_isolated=$(vsm token status 2>/dev/null | jq -r '.isolated // false' 2>/dev/null || printf 'false')
+  fi
+  if [[ $token_isolated == true && -x $prefix/usr/local/lib/vps-sub-meter/revocable/xray ]]; then
+    xray_bin="$prefix/usr/local/lib/vps-sub-meter/revocable/xray"
+  else
+    xray_bin=$(vsm_installed_core "$root" xray || true)
+  fi
+  if [[ $token_isolated == true && -x $prefix/usr/local/lib/vps-sub-meter/revocable/sing-box ]]; then
+    sb_bin="$prefix/usr/local/lib/vps-sub-meter/revocable/sing-box"
+  else
+    sb_bin=$(vsm_installed_core "$root" sing-box || true)
+  fi
   cf_bin=$(resolve_cf_bin || true)
   if [[ $root == / ]]; then
     XRAY_VERSION_LABEL=$(vsm_version_label xray vps-sub-meter-xray.service "$xray_bin")
@@ -1516,7 +1527,7 @@ show_subscription_qr_flow() {
 }
 
 pick_token_name() {
-  local title=$1 allow_default_only=${2:-1}
+  local title=$1 allow_default_only=${2:-1} purpose=${3:-active}
   local list total=0 i name masked is_def
   list=$(vsm token list --json) || return 1
   local -a names=() masks=() defs=()
@@ -1525,7 +1536,7 @@ pick_token_name() {
     names+=("$name")
     masks+=("$masked")
     defs+=("$is_def")
-  done < <(jq -r '.[] | [.name, .masked, (if .default then "默认" else "" end)] | @tsv' <<<"$list")
+  done < <(jq -r --arg purpose "$purpose" '.[] | select((.status // "active") == "active" or ($purpose == "revoke" and .status == "pending")) | [.name, .masked, (if .default then "默认" elif .status == "pending" then "待断连" else "" end)] | @tsv' <<<"$list")
 
   total=${#names[@]}
   if ((total == 0)); then
@@ -1542,7 +1553,11 @@ pick_token_name() {
   menu_section "$title"
   for ((i = 0; i < total; i++)); do
     local label="${names[i]}  ${masks[i]}"
-    [[ -n ${defs[i]} ]] && label+="  ($(paint 32 '默认'))"
+    if [[ -n ${defs[i]} ]]; then
+      local color=32
+      [[ ${defs[i]} == '待断连' ]] && color=33
+      label+="  ($(paint "$color" "${defs[i]}"))"
+    fi
     menu_item "$((i + 1))" "$label"
   done
   menu_item 0 '返回上一级'
@@ -1566,7 +1581,7 @@ menu_subscriptions() {
     fi
     printf '\n\n' >&2
     menu_item 1 '默认凭据订阅链接与二维码（含通用订阅）'
-    menu_item 2 '按设备凭据查看订阅与二维码（列表点选）'
+    menu_item 2 '按订阅凭据查看订阅与二维码（列表点选）'
     menu_item 3 '修改订阅名称（用于客户端显示与下载文件名）'
     menu_item 0 '返回主菜单'
     choose 3 '选择订阅操作' 0 || return 0
@@ -1575,7 +1590,7 @@ menu_subscriptions() {
         show_subscription_qr_flow '' 0 || true
         ;;
       2)
-        if pick_token_name '选择设备凭据' 1; then
+        if pick_token_name '选择订阅凭据' 1; then
           show_subscription_qr_flow "$picked_token_name" 0 || true
         fi
         ;;
@@ -1609,7 +1624,7 @@ menu_subscriptions() {
 
 menu_tokens() {
   require_initialized || return 1
-  local list rc picked_token_name=''
+  local list rc state isolated supported installed pending picked_token_name=''
   while true; do
     rc=0
     menu_heading '主菜单 › 订阅凭据管理 (Token)'
@@ -1617,21 +1632,39 @@ menu_tokens() {
       pause_if_interactive '按回车返回主菜单'
       return 1
     fi
-    printf '  %-4s %-18s %-14s %s\n' '编号' '凭据名称' '脱敏值' '标记'
-    jq -r 'to_entries[] | "  \(.key + 1).\t\(.value.name)\t\(.value.masked)\t\(if .value.default then "默认" else "-" end)"' <<<"$list" \
+    if ! state=$(vsm token status); then
+      pause_if_interactive '按回车返回主菜单'
+      return 1
+    fi
+    read -r isolated supported installed pending < <(jq -r '[.isolated, .supported, .cores_installed, (.pending_revocations // false)] | @tsv' <<<"$state")
+    if [[ $isolated == true ]]; then
+      printf '%s\n' '  独立节点凭据已启用。吊销会断开该订阅的节点连接。'
+    else
+      printf '%s\n' "  当前共用节点凭据。吊销仅停止订阅下载。（签名断连内核: $([[ $installed == true ]] && printf '已安装' || printf '未安装')）"
+    fi
+    if [[ $pending == true ]]; then
+      printf '  %s\n' "$(paint 33 '注意：存在待完成断连的订阅，请通过「3. 吊销指定凭据」重试以完成断连。')"
+    fi
+    printf '  %-4s %-18s %-14s %s\n' '编号' '凭据名称' '脱敏值' '状态'
+    jq -r 'to_entries[] | "  \(.key + 1).\t\(.value.name)\t\(.value.masked)\t\(if .value.status == "pending" then "待断连" elif .value.status == "revoked" then "已吊销" elif .value.default then "默认" else "有效" end)"' <<<"$list" \
       | awk -F'\t' '{ printf "  %-4s %-18s %-14s %s\n", $1, $2, $3, $4 }' || {
       pause_if_interactive '按回车返回主菜单'
       return 1
     }
     printf '\n'
-    menu_item 1 '新增设备凭据'
-    menu_item 2 '轮换默认凭据'
+    menu_item 1 '新增订阅凭据'
+    menu_item 2 '仅轮换默认订阅链接'
     menu_item 3 '吊销指定凭据（列表点选）'
+    menu_item 4 '启用独立节点凭据'
+    menu_item 5 '安装 / 更新支持断连的签名内核'
     menu_item 0 '返回主菜单'
-    choose 3 '选择凭据操作' 0 || return 0
+    choose 5 '选择凭据操作' 0 || return 0
     case $answer in
       1)
-        ask '新设备凭据名称（0 返回）' || continue
+        if [[ $isolated == true ]]; then
+          confirm '新增独立凭据需要应用节点配置，代理连接会短暂重连' 1 || continue
+        fi
+        ask '新订阅凭据名称（0 返回）' || continue
         [[ -n $answer ]] || continue
         vsm token add -- "$answer" || rc=$?
         pause_if_interactive
@@ -1642,11 +1675,43 @@ menu_tokens() {
         pause_if_interactive
         ;;
       3)
-        if pick_token_name '选择要吊销的凭据' 0; then
-          confirm "确认吊销凭据「${picked_token_name}」" 2 || continue
+        local allow_last=0 action='停止下载'
+        if [[ $isolated == true ]]; then allow_last=1; action='停止下载并断开该订阅的节点连接'; fi
+        if pick_token_name '选择要吊销的凭据' "$allow_last" revoke; then
+          confirm "确认吊销「${picked_token_name}」，${action}" 2 || continue
           vsm token revoke -- "$picked_token_name" || rc=$?
           pause_if_interactive
         fi
+        ;;
+      4)
+        if [[ $isolated == true ]]; then
+          printf '%s\n' '独立节点凭据已启用。'
+        elif [[ $supported != true ]]; then
+          printf '%s\n' '当前 Argo 入站不在支持范围。独立模式支持 Xray VLESS WS。'
+        elif [[ $installed != true ]]; then
+          printf '%s\n' '请先安装支持断连的签名内核。'
+        elif confirm '切换会替换旧共享凭据，并短暂重启代理。请准备刷新已有订阅，确认继续' 2; then
+          vsm token isolate --yes || rc=$?
+        else
+          continue
+        fi
+        pause_if_interactive
+        ;;
+      5)
+        if [[ $root != / || ! -x $script_dir/revocable-cores.sh ]]; then
+          printf '%s\n' '请使用签名发布包安装内核。'
+        elif confirm '确认下载并校验当前版本的可吊销内核' 1; then
+          if bash "$script_dir/revocable-cores.sh"; then
+            if [[ $isolated == true ]] && confirm '检测到已启用独立节点凭据，是否立即执行 vsm apply 切换到新版签名内核' 1; then
+              vsm apply || rc=$?
+            fi
+          else
+            rc=$?
+          fi
+        else
+          continue
+        fi
+        pause_if_interactive
         ;;
     esac
   done
@@ -2979,7 +3044,7 @@ upgrade_vsm_submenu() {
 }
 
 update_cores_submenu() {
-  local rc=0 use_latest=0
+  local rc=0 use_latest=0 isolated=false
   if [[ ! -f $script_dir/cores.sh ]]; then
     printf '找不到内核更新脚本: %s\n' "$script_dir/cores.sh" >&2
     pause_if_interactive
@@ -2988,10 +3053,32 @@ update_cores_submenu() {
   while true; do
     rc=0
     use_latest=0
+    isolated=false
+    if [[ -e $config_path ]]; then
+      isolated=$(vsm token status 2>/dev/null | jq -r '.isolated // false' 2>/dev/null || printf 'false')
+    fi
     finish_version_check || true
     menu_heading '主菜单 › 更新、模板与卸载 › 更新代理内核'
     printf '  Xray 当前    : %s%s\n' "$XRAY_VERSION_LABEL" "${LATEST_XRAY_VER:+  |  GitHub 最新: $LATEST_XRAY_VER}"
     printf '  sing-box 当前: %s%s\n\n' "$SB_VERSION_LABEL" "${LATEST_SB_VER:+  |  GitHub 最新: $LATEST_SB_VER}"
+    if [[ $isolated == true ]]; then
+      printf '  %s\n\n' "$(paint 33 '当前已启用独立节点凭据模式：运行内核来自签名可吊销内核包，不支持直接切换为上游普通内核。')"
+      menu_item 1 '更新当前版本的签名可吊销内核 (revocable-cores.sh) 并应用'
+      menu_item 0 '返回上一级'
+      choose 1 '选择操作' 0 || return 0
+      if [[ $root != / || ! -x $script_dir/revocable-cores.sh ]]; then
+        printf '请先升级到签名发行包。\n' >&2
+      elif confirm '确认从当前签名发行包更新可吊销内核并执行 vsm apply' 1; then
+        bash "$script_dir/revocable-cores.sh" && vsm apply || rc=$?
+        if ((rc == 0)); then
+          collect_core_and_versions
+        fi
+      else
+        continue
+      fi
+      pause_if_interactive
+      continue
+    fi
     if ((HAS_XRAY_UPDATE || HAS_SB_UPDATE)) && [[ -n $LATEST_XRAY_VER || -n $LATEST_SB_VER ]]; then
       menu_item 1 '更新到脚本指定稳定版本'
       menu_item 2 '更新到 GitHub 最新 Release 版本'

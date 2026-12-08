@@ -357,6 +357,7 @@ mkdir -p "$state/generations" "$root/usr/local/bin" "$root/etc/vps-sub-meter" "$
 printf old >"$root/usr/local/bin/vps-sub-meter"
 printf old >"$root/etc/vps-sub-meter/config.toml"
 printf old >"$state/generations/old"
+printf '{"credentials":{"11111111111111111111111111111111":"complete"}}' >"$state/subscription-revocations.json"
 printf old >"$units/vps-sub-meter.service"
 printf old >"$root/etc/unrelated"
 old_unit=vps-sub-meter.service
@@ -410,6 +411,10 @@ exit 41
             self.assertEqual((root / "usr/local/bin/vps-sub-meter").read_text(), "old")
             self.assertEqual((root / "etc/vps-sub-meter/config.toml").read_text(), "old")
             self.assertEqual((root / "var/lib/vps-sub-meter/generations/old").read_text(), "old")
+            self.assertEqual(
+                (root / "var/lib/vps-sub-meter/subscription-revocations.json").read_text(),
+                '{"credentials":{"11111111111111111111111111111111":"complete"}}',
+            )
             self.assertFalse((root / "var/lib/vps-sub-meter/generations/new").exists())
             self.assertEqual((root / "etc/systemd/system/vps-sub-meter.service").read_text(), "old")
             self.assertFalse((root / "etc/systemd/system/vps-sub-meter-xray.service").exists())

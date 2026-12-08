@@ -1005,6 +1005,84 @@ mod tests {
     }
 
     #[test]
+    fn subscription_client_bundles_do_not_share_node_credentials() {
+        use crate::render::compile_subscription_clients;
+        use crate::secrets::SubscriptionNodeCredentials;
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = sample_config();
+        let sec = crate::test_secrets::fixture(&cfg);
+        let first = SubscriptionNodeCredentials::generate(&cfg).unwrap();
+        let second = SubscriptionNodeCredentials::generate(&cfg).unwrap();
+        let (direct, argo) = compile_subscription_clients(dir.path(), &cfg, &sec, &first).unwrap();
+        let (other, other_argo) =
+            compile_subscription_clients(dir.path(), &cfg, &sec, &second).unwrap();
+
+        let shadowrocket =
+            String::from_utf8(STANDARD.decode(&direct.shadowrocket_txt).unwrap()).unwrap();
+        for representation in [&direct.clash_yaml, &direct.uri_txt, &shadowrocket] {
+            assert!(representation.contains(&first.reality_uuid));
+            assert!(representation.contains(&first.xhttp_uuid));
+            assert!(!representation.contains(&sec.vless_reality_pqc.uuid));
+            assert!(!representation.contains(&second.reality_uuid));
+        }
+        for representation in [
+            &direct.clash_yaml,
+            direct.sing_box_json.as_ref().unwrap(),
+            &direct.uri_txt,
+        ] {
+            assert!(representation.contains(&first.anytls_password));
+            assert!(representation.contains(&first.hysteria2_password));
+            assert!(representation.contains(&first.tuic_uuid));
+            assert!(representation.contains(&first.tuic_password));
+            assert!(!representation.contains(&sec.anytls_tcp.password));
+            assert!(!representation.contains(&second.anytls_password));
+        }
+        assert!(other.clash_yaml.contains(&second.reality_uuid));
+        assert!(!other.clash_yaml.contains(&first.reality_uuid));
+
+        let argo = argo.unwrap();
+        let common_path = &sec.argo_ws["ws-vless"].path;
+        assert!(argo.clash_yaml.contains(&first.argo_uuids["ws-vless"]));
+        assert!(argo.clash_yaml.contains(common_path));
+        assert!(!argo.clash_yaml.contains(&sec.argo_ws["ws-vless"].uuid));
+        assert!(
+            other_argo
+                .unwrap()
+                .clash_yaml
+                .contains(&second.argo_uuids["ws-vless"])
+        );
+
+        let certs = cert_paths(dir.path(), &cfg);
+        let (xray, singbox) = crate::render::compile_subscription_servers(
+            &cfg,
+            &sec,
+            &certs,
+            std::slice::from_ref(&second),
+        )
+        .unwrap();
+        let xray = xray.unwrap();
+        assert!(xray.contains(&second.reality_uuid));
+        assert!(xray.contains(&second.xhttp_uuid));
+        assert!(xray.contains(&second.argo_uuids["ws-vless"]));
+        assert!(!xray.contains(&first.reality_uuid));
+        assert!(!xray.contains(&sec.vless_reality_pqc.uuid));
+        let singbox = singbox.unwrap();
+        assert!(singbox.contains(&second.anytls_password));
+        assert!(singbox.contains(&second.hysteria2_password));
+        assert!(singbox.contains(&second.tuic_uuid));
+        assert!(singbox.contains(&second.tuic_password));
+        assert!(!singbox.contains(&first.anytls_password));
+        assert!(!singbox.contains(&sec.anytls_tcp.password));
+
+        let (xray, singbox) =
+            crate::render::compile_subscription_servers(&cfg, &sec, &certs, &[]).unwrap();
+        assert!(!xray.unwrap().contains(&sec.vless_reality_pqc.uuid));
+        assert!(!singbox.unwrap().contains(&sec.anytls_tcp.password));
+    }
+
+    #[test]
     fn ip_mode_pins_tls_certificates_in_supported_formats() {
         const CERT_PIN: &str = "b7c112a61fb4bdd8a62f57570e18a947404370395e4649a71f404c14063f626d";
         const PUBLIC_KEY_PIN: &str = "VDceoxJtdji1+mV50mQWwyLhpqWo7Rs+yNajUzp1I/Y=";

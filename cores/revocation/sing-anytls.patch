@@ -1,0 +1,415 @@
+diff --git a/service.go b/service.go
+index c58f365a52a1c9441ae1da89bfe1ef970bbf06a8..3a9c3d1d34e049543e536170030daa741a2ee5e8 100644
+--- a/service.go
++++ b/service.go
+@@ -7,6 +7,7 @@ import (
+ 	"errors"
+ 	"net"
+ 	"os"
++	"sync"
+ 
+ 	"github.com/anytls/sing-anytls/padding"
+ 	"github.com/anytls/sing-anytls/session"
+@@ -21,11 +22,21 @@ import (
+ )
+ 
+ type Service struct {
+-	users           map[[32]byte]string
+-	padding         atomic.TypedValue[*padding.PaddingFactory]
+-	handler         N.TCPConnectionHandlerEx
+-	fallbackHandler N.TCPConnectionHandlerEx
+-	logger          logger.ContextLogger
++	authMu           sync.Mutex
++	users            map[[32]byte]string
++	revoked          map[string]struct{}
++	revokedPasswords map[[32]byte]struct{}
++	active           map[string]map[*activeSession]struct{}
++	padding          atomic.TypedValue[*padding.PaddingFactory]
++	handler          N.TCPConnectionHandlerEx
++	fallbackHandler  N.TCPConnectionHandlerEx
++	logger           logger.ContextLogger
++}
++
++type activeSession struct {
++	conn   net.Conn
++	cancel context.CancelFunc
++	done   chan struct{}
+ }
+ 
+ type ServiceConfig struct {
+@@ -43,10 +54,13 @@ type User struct {
+ 
+ func NewService(config ServiceConfig) (*Service, error) {
+ 	service := &Service{
+-		handler:         config.Handler,
+-		fallbackHandler: config.FallbackHandler,
+-		logger:          config.Logger,
+-		users:           make(map[[32]byte]string),
++		handler:          config.Handler,
++		fallbackHandler:  config.FallbackHandler,
++		logger:           config.Logger,
++		users:            make(map[[32]byte]string),
++		revoked:          make(map[string]struct{}),
++		revokedPasswords: make(map[[32]byte]struct{}),
++		active:           make(map[string]map[*activeSession]struct{}),
+ 	}
+ 
+ 	if service.handler == nil || service.logger == nil {
+@@ -65,13 +79,53 @@ func NewService(config ServiceConfig) (*Service, error) {
+ }
+ 
+ func (s *Service) UpdateUsers(users []User) {
++	s.authMu.Lock()
++	defer s.authMu.Unlock()
+ 	u := make(map[[32]byte]string)
+ 	for _, user := range users {
+-		u[sha256.Sum256([]byte(user.Password))] = user.Name
++		digest := sha256.Sum256([]byte(user.Password))
++		_, deniedName := s.revoked[user.Name]
++		_, deniedPassword := s.revokedPasswords[digest]
++		if !deniedName && !deniedPassword {
++			u[digest] = user.Name
++		}
+ 	}
+ 	s.users = u
+ }
+ 
++// RevokeUser permanently retires this credential name for this service
++// instance and interrupts its authenticated transports, including idle ones.
++func (s *Service) RevokeUser(ctx context.Context, name string) error {
++	if name == "" {
++		return os.ErrInvalid
++	}
++	s.authMu.Lock()
++	s.revoked[name] = struct{}{}
++	for digest, user := range s.users {
++		if user == name {
++			delete(s.users, digest)
++			s.revokedPasswords[digest] = struct{}{}
++		}
++	}
++	connections := make([]*activeSession, 0, len(s.active[name]))
++	for connection := range s.active[name] {
++		connections = append(connections, connection)
++	}
++	s.authMu.Unlock()
++	for _, connection := range connections {
++		connection.cancel()
++		_ = connection.conn.Close()
++	}
++	for _, connection := range connections {
++		select {
++		case <-connection.done:
++		case <-ctx.Done():
++			return ctx.Err()
++		}
++	}
++	return nil
++}
++
+ // NewConnection `conn` should be plaintext
+ func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
+ 	b := buf.NewPacket()
+@@ -90,12 +144,30 @@ func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
+ 	}
+ 	var passwordSha256 [32]byte
+ 	copy(passwordSha256[:], by)
+-	if user, ok := s.users[passwordSha256]; ok {
+-		ctx = auth.ContextWithUser(ctx, user)
+-	} else {
++	s.authMu.Lock()
++	user, ok := s.users[passwordSha256]
++	if !ok {
++		s.authMu.Unlock()
+ 		b.Resize(0, n)
+ 		return s.fallback(ctx, conn, source, E.New("unknown user password"), onClose)
+ 	}
++	ctx, cancel := context.WithCancel(auth.ContextWithUser(ctx, user))
++	connection := &activeSession{conn: conn, cancel: cancel, done: make(chan struct{})}
++	if s.active[user] == nil {
++		s.active[user] = make(map[*activeSession]struct{})
++	}
++	s.active[user][connection] = struct{}{}
++	s.authMu.Unlock()
++	defer func() {
++		cancel()
++		s.authMu.Lock()
++		delete(s.active[user], connection)
++		if len(s.active[user]) == 0 {
++			delete(s.active, user)
++		}
++		close(connection.done)
++		s.authMu.Unlock()
++	}()
+ 	by, err = b.ReadBytes(2)
+ 	if err != nil {
+ 		b.Resize(0, n)
+diff --git a/service_revoke_test.go b/service_revoke_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f9e4a268f7cb25d9f9c06113807cea25f5c164c
+--- /dev/null
++++ b/service_revoke_test.go
+@@ -0,0 +1,117 @@
++package anytls
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/anytls/sing-anytls/padding"
++	"github.com/sagernet/sing/common/logger"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++type echoHandler struct{}
++
++func (echoHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _, _ M.Socksaddr, _ N.CloseHandlerFunc) {
++	defer conn.Close()
++	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
++	defer stop()
++	_, _ = io.Copy(conn, conn)
++}
++
++func TestRevokeUserClosesTransportAndKeepsOtherUser(t *testing.T) {
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	users := []User{{Name: "revoke", Password: "first-password"}, {Name: "keep", Password: "second-password"}}
++	service, err := NewService(ServiceConfig{
++		Handler: echoHandler{}, Logger: logger.NOP(), Users: users, PaddingScheme: padding.DefaultPaddingScheme,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	listener, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	go func() {
++		for {
++			conn, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer conn.Close()
++				_ = service.NewConnection(ctx, conn, M.Socksaddr{}, func(error) {})
++			}()
++		}
++	}()
++	newClient := func(password string) *Client {
++		client, err := NewClient(ctx, ClientConfig{
++			Password: password, Logger: logger.NOP(),
++			DialOut: func(ctx context.Context) (net.Conn, error) {
++				return (&net.Dialer{}).DialContext(ctx, "tcp4", listener.Addr().String())
++			},
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { _ = client.Close() })
++		return client
++	}
++	open := func(client *Client) (net.Conn, error) {
++		conn, err := client.CreateProxy(ctx, M.ParseSocksaddr("example.test:80"))
++		if err == nil {
++			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
++			t.Cleanup(func() { _ = conn.Close() })
++		}
++		return conn, err
++	}
++	probe := func(conn net.Conn) error {
++		if _, err := conn.Write([]byte("ping")); err != nil {
++			return err
++		}
++		reply := make([]byte, 4)
++		if _, err := io.ReadFull(conn, reply); err != nil {
++			return err
++		}
++		if string(reply) != "ping" {
++			return errors.New("unexpected echo")
++		}
++		return nil
++	}
++	target, err := open(newClient(users[0].Password))
++	if err != nil {
++		t.Fatal(err)
++	}
++	other, err := open(newClient(users[1].Password))
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, conn := range []net.Conn{target, other} {
++		if err := probe(conn); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := service.RevokeUser(ctx, "revoke"); err != nil {
++		t.Fatal(err)
++	}
++	if err := probe(target); err == nil {
++		t.Fatal("target transport still relays")
++	}
++	if err := probe(other); err != nil {
++		t.Fatal("unrelated transport was interrupted:", err)
++	}
++	service.UpdateUsers(append(users, User{Name: "alias", Password: users[0].Password}))
++	fresh, err := open(newClient(users[0].Password))
++	if err == nil && probe(fresh) == nil {
++		t.Fatal("credentials were admitted again after a stale user update")
++	}
++	if err := service.RevokeUser(ctx, "revoke"); err != nil {
++		t.Fatal("revocation retry failed:", err)
++	}
++}
+diff --git a/session/client.go b/session/client.go
+index a6d37c8d9cc6533969eb797d86b9fc6178bf94f3..5437b11a26471aa7e61df951b67477456f026b88 100644
+--- a/session/client.go
++++ b/session/client.go
+@@ -95,7 +95,7 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
+ 		return nil, fmt.Errorf("failed to create stream: %w", err)
+ 	}
+ 
+-	stream.dieHook = func() {
++	stream.setDieHook(func() {
+ 		// If Session is not closed, put this Stream to pool
+ 		if !session.IsClosed() {
+ 			select {
+@@ -109,7 +109,7 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
+ 				c.idleSessionLock.Unlock()
+ 			}
+ 		}
+-	}
++	})
+ 
+ 	return stream, nil
+ }
+diff --git a/session/stream.go b/session/stream.go
+index a962374225ecbfacca7fedf4d97e275c486cfc86..35d1dabcb75ee3b83c82197b55c447920faeab0b 100644
+--- a/session/stream.go
++++ b/session/stream.go
+@@ -5,6 +5,7 @@ import (
+ 	"net"
+ 	"os"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/anytls/sing-anytls/pipe"
+@@ -20,9 +21,9 @@ type Stream struct {
+ 	pipeW         *pipe.PipeWriter
+ 	writeDeadline pipe.PipeDeadline
+ 
+-	dieOnce sync.Once
++	dieMu   sync.Mutex
+ 	dieHook func()
+-	dieErr  error
++	dieErr  atomic.Pointer[error]
+ 
+ 	reportOnce sync.Once
+ }
+@@ -40,8 +41,10 @@ func newStream(id uint32, sess *Session) *Stream {
+ // Read implements net.Conn
+ func (s *Stream) Read(b []byte) (n int, err error) {
+ 	n, err = s.pipeR.Read(b)
+-	if n == 0 && s.dieErr != nil {
+-		err = s.dieErr
++	if n == 0 {
++		if closed := s.closedError(); closed != nil {
++			err = closed
++		}
+ 	}
+ 	return
+ }
+@@ -53,8 +56,8 @@ func (s *Stream) Write(b []byte) (n int, err error) {
+ 		return 0, os.ErrDeadlineExceeded
+ 	default:
+ 	}
+-	if s.dieErr != nil {
+-		return 0, s.dieErr
++	if closed := s.closedError(); closed != nil {
++		return 0, closed
+ 	}
+ 	n, err = s.sess.writeDataFrame(s.id, b)
+ 	return
+@@ -67,36 +70,49 @@ func (s *Stream) Close() error {
+ 
+ // closeLocally only closes Stream and don't notify remote peer
+ func (s *Stream) closeLocally() {
+-	var once bool
+-	s.dieOnce.Do(func() {
+-		s.dieErr = net.ErrClosed
+-		s.pipeR.Close()
+-		once = true
+-	})
+-	if once {
+-		if s.dieHook != nil {
+-			s.dieHook()
+-			s.dieHook = nil
+-		}
+-	}
++	_ = s.finish(net.ErrClosed)
+ }
+ 
+ func (s *Stream) closeWithError(err error) error {
+-	var once bool
+-	s.dieOnce.Do(func() {
+-		s.dieErr = err
+-		s.pipeR.Close()
+-		once = true
+-	})
+-	if once {
+-		if s.dieHook != nil {
+-			s.dieHook()
+-			s.dieHook = nil
+-		}
+-		return s.sess.streamClosed(s.id)
+-	} else {
+-		return s.dieErr
++	if previous := s.finish(err); previous != nil {
++		return previous
++	}
++	return s.sess.streamClosed(s.id)
++}
++
++func (s *Stream) closedError() error {
++	if closed := s.dieErr.Load(); closed != nil {
++		return *closed
++	}
++	return nil
++}
++
++func (s *Stream) setDieHook(hook func()) {
++	s.dieMu.Lock()
++	if s.dieErr.Load() == nil {
++		s.dieHook = hook
++		s.dieMu.Unlock()
++		return
+ 	}
++	s.dieMu.Unlock()
++	hook()
++}
++
++func (s *Stream) finish(err error) error {
++	s.dieMu.Lock()
++	if previous := s.closedError(); previous != nil {
++		s.dieMu.Unlock()
++		return previous
++	}
++	s.dieErr.Store(&err)
++	hook := s.dieHook
++	s.dieHook = nil
++	s.dieMu.Unlock()
++	_ = s.pipeR.Close()
++	if hook != nil {
++		hook()
++	}
++	return nil
+ }
+ 
+ func (s *Stream) SetReadDeadline(t time.Time) error {

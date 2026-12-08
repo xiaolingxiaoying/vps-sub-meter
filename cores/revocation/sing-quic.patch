@@ -1,0 +1,528 @@
+diff --git a/hysteria2/service.go b/hysteria2/service.go
+index cf453d214192bbfc38d22e37483394cf5a1b5e40..45be9b9d56e5547b39151070d531d684c862ee29 100644
+--- a/hysteria2/service.go
++++ b/hysteria2/service.go
+@@ -9,6 +9,7 @@ import (
+ 	"os"
+ 	"runtime"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/sagernet/quic-go"
+@@ -20,6 +21,7 @@ import (
+ 	hyCC "github.com/sagernet/sing-quic/hysteria/congestion"
+ 	"github.com/sagernet/sing-quic/hysteria2/internal/protocol"
+ 	"github.com/sagernet/sing-quic/hysteria2/realm"
++	"github.com/sagernet/sing-quic/internal/credential"
+ 	"github.com/sagernet/sing/common"
+ 	"github.com/sagernet/sing/common/auth"
+ 	E "github.com/sagernet/sing/common/exceptions"
+@@ -69,6 +71,8 @@ type Service[U comparable] struct {
+ 	tlsConfig             aTLS.ServerConfig
+ 	quicConfig            *quic.Config
+ 	userMap               map[string]U
++	usersMu               sync.RWMutex
++	sessions              credential.Sessions[U]
+ 	udpDisabled           bool
+ 	udpTimeout            time.Duration
+ 	handler               ServerHandler
+@@ -153,7 +157,13 @@ func (s *Service[U]) UpdateUsers(userList []U, passwordList []string) {
+ 	for i, user := range userList {
+ 		userMap[passwordList[i]] = user
+ 	}
++	s.usersMu.Lock()
+ 	s.userMap = userMap
++	s.usersMu.Unlock()
++}
++
++func (s *Service[U]) RevokeUser(ctx context.Context, user U) error {
++	return s.sessions.Revoke(ctx, user)
+ }
+ 
+ func (s *Service[U]) Start(conn net.PacketConn) error {
+@@ -240,9 +250,13 @@ func (s *Service[U]) loopConnections(listener qtls.Listener) {
+ }
+ 
+ func (s *Service[U]) handleConnection(connection *quic.Conn) {
++	ctx, cancel := context.WithCancel(s.ctx)
++	defer cancel()
++	defer context.AfterFunc(connection.Context(), cancel)()
+ 	session := &serverSession[U]{
+ 		Service:    s,
+-		ctx:        s.ctx,
++		ctx:        ctx,
++		cancel:     cancel,
+ 		quicConn:   connection,
+ 		connDone:   make(chan struct{}),
+ 		udpConnMap: make(map[uint32]*udpPacketConn),
+@@ -258,11 +272,13 @@ func (s *Service[U]) handleConnection(connection *quic.Conn) {
+ type serverSession[U comparable] struct {
+ 	*Service[U]
+ 	ctx           context.Context
++	cancel        context.CancelFunc
+ 	quicConn      *quic.Conn
+ 	connAccess    sync.Mutex
+ 	connDone      chan struct{}
+ 	connErr       error
+-	authenticated bool
++	authAccess    sync.Mutex
++	authenticated atomic.Bool
+ 	authUser      U
+ 	udpAccess     sync.RWMutex
+ 	udpConnMap    map[uint32]*udpPacketConn
+@@ -270,7 +286,9 @@ type serverSession[U comparable] struct {
+ 
+ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
+-		if s.authenticated {
++		s.authAccess.Lock()
++		if s.authenticated.Load() {
++			s.authAccess.Unlock()
+ 			protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
+ 				UDPEnabled: !s.udpDisabled,
+ 				Rx:         s.receiveBPS,
+@@ -280,19 +298,30 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 			return
+ 		}
+ 		request := protocol.AuthRequestFromHeader(r.Header)
++		s.usersMu.RLock()
+ 		user, loaded := s.userMap[request.Auth]
++		s.usersMu.RUnlock()
+ 		if !loaded {
++			s.authAccess.Unlock()
+ 			s.masqueradeHandler.ServeHTTP(w, r)
+ 			return
+ 		}
+-		s.authUser = user
+-		s.authenticated = true
+-		var rxAuto bool
+ 		if s.receiveBPS > 0 && s.ignoreClientBandwidth && request.Rx == 0 {
++			s.authAccess.Unlock()
+ 			s.logger.Debug("process connection from ", r.RemoteAddr, ": BBR disabled by server")
+ 			s.masqueradeHandler.ServeHTTP(w, r)
+ 			return
+-		} else if !(s.receiveBPS == 0 && s.ignoreClientBandwidth) && request.Rx > 0 {
++		}
++		if !s.sessions.Register(user, s.quicConn.Context(), func() {
++			s.cancel()
++			s.closeWithError(context.Canceled)
++		}) {
++			s.authAccess.Unlock()
++			s.masqueradeHandler.ServeHTTP(w, r)
++			return
++		}
++		var rxAuto bool
++		if !(s.receiveBPS == 0 && s.ignoreClientBandwidth) && request.Rx > 0 {
+ 			rx := request.Rx
+ 			if s.sendBPS > 0 && rx > s.sendBPS {
+ 				rx = s.sendBPS
+@@ -305,6 +334,9 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 			))
+ 			rxAuto = true
+ 		}
++		s.authUser = user
++		s.authenticated.Store(true)
++		s.authAccess.Unlock()
+ 		protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
+ 			UDPEnabled: !s.udpDisabled,
+ 			Rx:         s.receiveBPS,
+@@ -329,7 +361,7 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ func (s *serverSession[U]) dispatchStream(frameType http3.FrameType, stream *quic.Stream, err error) (bool, error) {
+-	if !s.authenticated || err != nil {
++	if !s.authenticated.Load() || err != nil {
+ 		return false, nil
+ 	}
+ 	if frameType != protocol.FrameTypeTCPRequest {
+diff --git a/internal/credential/integration_test.go b/internal/credential/integration_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae1f4fd0d0de368b739f4fd1b3cec80a459f26a1
+--- /dev/null
++++ b/internal/credential/integration_test.go
+@@ -0,0 +1,218 @@
++package credential_test
++
++import (
++	"context"
++	"crypto/ed25519"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"io"
++	"math/big"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-quic/hysteria2"
++	"github.com/sagernet/sing-quic/tuic"
++	"github.com/sagernet/sing/common/buf"
++	"github.com/sagernet/sing/common/logger"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	aTLS "github.com/sagernet/sing/common/tls"
++)
++
++type tlsConfig struct {
++	config  *tls.Config
++	timeout time.Duration
++}
++
++func (c *tlsConfig) ServerName() string                      { return c.config.ServerName }
++func (c *tlsConfig) SetServerName(name string)               { c.config.ServerName = name }
++func (c *tlsConfig) NextProtos() []string                    { return c.config.NextProtos }
++func (c *tlsConfig) SetNextProtos(protocols []string)        { c.config.NextProtos = protocols }
++func (c *tlsConfig) HandshakeTimeout() time.Duration         { return c.timeout }
++func (c *tlsConfig) SetHandshakeTimeout(d time.Duration)     { c.timeout = d }
++func (c *tlsConfig) STDConfig() (*tls.Config, error)         { return c.config, nil }
++func (c *tlsConfig) Client(conn net.Conn) (aTLS.Conn, error) { return tls.Client(conn, c.config), nil }
++func (c *tlsConfig) Server(conn net.Conn) (aTLS.Conn, error) { return tls.Server(conn, c.config), nil }
++func (c *tlsConfig) Clone() aTLS.Config                      { return &tlsConfig{c.config.Clone(), c.timeout} }
++func (c *tlsConfig) Start() error                            { return nil }
++func (c *tlsConfig) Close() error                            { return nil }
++
++func testTLS(t *testing.T) (*tlsConfig, *tlsConfig) {
++	t.Helper()
++	pub, key, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cert := &x509.Certificate{
++		SerialNumber: big.NewInt(1), DNSNames: []string{"localhost"},
++		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
++		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++	}
++	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	parsed, err := x509.ParseCertificate(der)
++	if err != nil {
++		t.Fatal(err)
++	}
++	roots := x509.NewCertPool()
++	roots.AddCert(parsed)
++	server := &tlsConfig{config: &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, NextProtos: []string{"h3"}}}
++	client := &tlsConfig{config: &tls.Config{ServerName: "localhost", RootCAs: roots, NextProtos: []string{"h3"}}}
++	return server, client
++}
++
++type echoHandler struct{}
++
++func (echoHandler) NewConnectionEx(_ context.Context, conn net.Conn, _, _ M.Socksaddr, _ N.CloseHandlerFunc) {
++	defer conn.Close()
++	_, _ = io.Copy(conn, conn)
++}
++
++func (echoHandler) NewPacketConnectionEx(_ context.Context, conn N.PacketConn, _, _ M.Socksaddr, _ N.CloseHandlerFunc) {
++	defer conn.Close()
++	for {
++		packet := buf.NewPacket()
++		destination, err := conn.ReadPacket(packet)
++		if err != nil {
++			packet.Release()
++			return
++		}
++		if err := conn.WritePacket(packet, destination); err != nil {
++			return
++		}
++	}
++}
++
++type client interface {
++	DialConn(context.Context, M.Socksaddr) (net.Conn, error)
++	ListenPacket(context.Context) (net.PacketConn, error)
++	CloseWithError(error) error
++}
++
++type server interface {
++	Start(net.PacketConn) error
++	Close() error
++	RevokeUser(context.Context, string) error
++}
++
++func TestRevokeAuthenticatedQUICTransport(t *testing.T) {
++	for _, protocol := range []string{"hysteria2", "tuic"} {
++		t.Run(protocol, func(t *testing.T) {
++			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
++			defer cancel()
++			listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer listener.Close()
++			addr := M.SocksaddrFromNet(listener.LocalAddr())
++			serverTLS, clientTLS := testTLS(t)
++			users := []string{"revoke", "keep"}
++			passwords := []string{"first-password", "second-password"}
++			uuids := [][16]byte{{1}, {2}}
++			var endpoint server
++			var newClient func(int) (client, error)
++			switch protocol {
++			case "hysteria2":
++				h, err := hysteria2.NewService[string](hysteria2.ServiceOptions{Context: ctx, TLSConfig: serverTLS, Logger: logger.NOP(), Handler: echoHandler{}, UDPTimeout: time.Second * 10})
++				if err != nil {
++					t.Fatal(err)
++				}
++				h.UpdateUsers(users, passwords)
++				endpoint = h
++				newClient = func(index int) (client, error) {
++					return hysteria2.NewClient(hysteria2.ClientOptions{Context: ctx, Dialer: N.SystemDialer, ServerAddress: addr, Logger: logger.NOP(), TLSConfig: clientTLS.Clone(), Password: passwords[index]})
++				}
++			case "tuic":
++				h, err := tuic.NewService[string](tuic.ServiceOptions{Context: ctx, TLSConfig: serverTLS, Logger: logger.NOP(), Handler: echoHandler{}, AuthTimeout: time.Second * 3, UDPTimeout: time.Second * 10, ZeroRTTHandshake: true})
++				if err != nil {
++					t.Fatal(err)
++				}
++				h.UpdateUsers(users, uuids, passwords)
++				endpoint = h
++				newClient = func(index int) (client, error) {
++					return tuic.NewClient(tuic.ClientOptions{Context: ctx, Dialer: N.SystemDialer, ServerAddress: addr, TLSConfig: clientTLS.Clone(), Password: passwords[index], UUID: uuids[index], ZeroRTTHandshake: true})
++				}
++			}
++			if err := endpoint.Start(listener); err != nil {
++				t.Fatal(err)
++			}
++			defer endpoint.Close()
++			newTestClient := func(index int) client {
++				t.Helper()
++				c, err := newClient(index)
++				if err != nil {
++					t.Fatal(err)
++				}
++				t.Cleanup(func() { _ = c.CloseWithError(context.Canceled) })
++				return c
++			}
++			dest := M.ParseSocksaddr("example.test:80")
++			open := func(c client) (net.Conn, error) { return c.DialConn(ctx, dest) }
++			streams := make([]net.Conn, 2)
++			packets := make([]net.PacketConn, 2)
++			for index := range users {
++				c := newTestClient(index)
++				streams[index], err = open(c)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer streams[index].Close()
++				packets[index], err = c.ListenPacket(ctx)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer packets[index].Close()
++			}
++			tcpProbe := func(c net.Conn) error {
++				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
++				if _, err := c.Write([]byte("ping")); err != nil {
++					return err
++				}
++				response := make([]byte, 4)
++				_, err := io.ReadFull(c, response)
++				return err
++			}
++			udpProbe := func(c net.PacketConn) error {
++				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
++				if _, err := c.WriteTo([]byte("ping"), dest); err != nil {
++					return err
++				}
++				response := make([]byte, 4)
++				_, _, err := c.ReadFrom(response)
++				return err
++			}
++			for i := range users {
++				if err := tcpProbe(streams[i]); err != nil {
++					t.Fatal("TCP setup:", err)
++				}
++				if err := udpProbe(packets[i]); err != nil {
++					t.Fatal("UDP setup:", err)
++				}
++			}
++			if err := endpoint.RevokeUser(ctx, users[0]); err != nil {
++				t.Fatal(err)
++			}
++			if tcpProbe(streams[0]) == nil || udpProbe(packets[0]) == nil {
++				t.Fatal("revoked transport still forwards")
++			}
++			if err := tcpProbe(streams[1]); err != nil {
++				t.Fatal("unrelated TCP stream:", err)
++			}
++			if err := udpProbe(packets[1]); err != nil {
++				t.Fatal("unrelated UDP association:", err)
++			}
++			fresh, err := open(newTestClient(0))
++			if err == nil {
++				defer fresh.Close()
++				if tcpProbe(fresh) == nil {
++					t.Fatal("revoked credentials still authenticate")
++				}
++			}
++		})
++	}
++}
+diff --git a/internal/credential/sessions.go b/internal/credential/sessions.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c7f386bec1654810b42298903db438bfa95ba73
+--- /dev/null
++++ b/internal/credential/sessions.go
+@@ -0,0 +1,72 @@
++package credential
++
++import (
++	"context"
++	"sync"
++)
++
++// Sessions fences admission and tracks authenticated parent transports.
++// The owner must never reuse an identity for a replacement credential.
++type Sessions[U comparable] struct {
++	mu      sync.Mutex
++	revoked map[U]struct{}
++	active  map[U]map[*entry]struct{}
++}
++
++type entry struct {
++	close func()
++	done  <-chan struct{}
++}
++
++// Register accepts a transport unless this identity is already revoked.
++// The caller is responsible for closing a rejected transport.
++func (s *Sessions[U]) Register(user U, lifetime context.Context, closeTransport func()) bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if _, denied := s.revoked[user]; denied || lifetime.Err() != nil {
++		return false
++	}
++	if s.active == nil {
++		s.active = make(map[U]map[*entry]struct{})
++	}
++	if s.active[user] == nil {
++		s.active[user] = make(map[*entry]struct{})
++	}
++	active := &entry{close: closeTransport, done: lifetime.Done()}
++	s.active[user][active] = struct{}{}
++	context.AfterFunc(lifetime, func() {
++		s.mu.Lock()
++		delete(s.active[user], active)
++		if len(s.active[user]) == 0 {
++			delete(s.active, user)
++		}
++		s.mu.Unlock()
++	})
++	return true
++}
++
++// Revoke rejects new transports immediately and waits for the existing
++// connections to close, or for the controller's deadline.
++func (s *Sessions[U]) Revoke(ctx context.Context, user U) error {
++	s.mu.Lock()
++	if s.revoked == nil {
++		s.revoked = make(map[U]struct{})
++	}
++	s.revoked[user] = struct{}{}
++	connections := make([]*entry, 0, len(s.active[user]))
++	for active := range s.active[user] {
++		connections = append(connections, active)
++	}
++	s.mu.Unlock()
++	for _, active := range connections {
++		active.close()
++	}
++	for _, active := range connections {
++		select {
++		case <-active.done:
++		case <-ctx.Done():
++			return ctx.Err()
++		}
++	}
++	return nil
++}
+diff --git a/tuic/service.go b/tuic/service.go
+index d4535e73db732573d7e1e872204bcfaa1b917675..775778eb97bc27121df7c901fe2796a45bd91e8c 100644
+--- a/tuic/service.go
++++ b/tuic/service.go
+@@ -13,6 +13,7 @@ import (
+ 
+ 	"github.com/sagernet/quic-go"
+ 	qtls "github.com/sagernet/sing-quic"
++	"github.com/sagernet/sing-quic/internal/credential"
+ 	"github.com/sagernet/sing/common"
+ 	"github.com/sagernet/sing/common/auth"
+ 	"github.com/sagernet/sing/common/buf"
+@@ -52,6 +53,8 @@ type Service[U comparable] struct {
+ 	quicConfig        *quic.Config
+ 	userMap           map[[16]byte]U
+ 	passwordMap       map[U]string
++	usersMu           sync.RWMutex
++	sessions          credential.Sessions[U]
+ 	congestionControl string
+ 	authTimeout       time.Duration
+ 	udpTimeout        time.Duration
+@@ -104,8 +107,14 @@ func (s *Service[U]) UpdateUsers(userList []U, uuidList [][16]byte, passwordList
+ 		userMap[uuidList[index]] = userList[index]
+ 		passwordMap[userList[index]] = passwordList[index]
+ 	}
++	s.usersMu.Lock()
+ 	s.userMap = userMap
+ 	s.passwordMap = passwordMap
++	s.usersMu.Unlock()
++}
++
++func (s *Service[U]) RevokeUser(ctx context.Context, user U) error {
++	return s.sessions.Revoke(ctx, user)
+ }
+ 
+ func (s *Service[U]) Start(conn net.PacketConn) error {
+@@ -161,9 +170,12 @@ func (s *Service[U]) Close() error {
+ 
+ func (s *Service[U]) handleConnection(connection *quic.Conn) {
+ 	setCongestion(s.ctx, connection, s.congestionControl)
++	ctx, cancel := context.WithCancel(s.ctx)
++	context.AfterFunc(connection.Context(), cancel)
+ 	session := &serverSession[U]{
+ 		Service:    s,
+-		ctx:        s.ctx,
++		ctx:        ctx,
++		cancel:     cancel,
+ 		quicConn:   connection,
+ 		connDone:   make(chan struct{}),
+ 		authDone:   make(chan struct{}),
+@@ -175,6 +187,7 @@ func (s *Service[U]) handleConnection(connection *quic.Conn) {
+ type serverSession[U comparable] struct {
+ 	*Service[U]
+ 	ctx        context.Context
++	cancel     context.CancelFunc
+ 	quicConn   *quic.Conn
+ 	connAccess sync.Mutex
+ 	connDone   chan struct{}
+@@ -241,12 +254,15 @@ func (s *serverSession[U]) handleUniStream(stream *quic.ReceiveStream) error {
+ 		}
+ 		var userUUID [16]byte
+ 		copy(userUUID[:], buffer.Range(2, 2+16))
++		s.usersMu.RLock()
+ 		user, loaded := s.userMap[userUUID]
++		password := s.passwordMap[user]
++		s.usersMu.RUnlock()
+ 		if !loaded {
+ 			return E.New("authentication: unknown user ", uuid.UUID(userUUID))
+ 		}
+ 		handshakeState := s.quicConn.ConnectionState()
+-		tuicToken, err := handshakeState.TLS.ExportKeyingMaterial(string(userUUID[:]), []byte(s.passwordMap[user]), 32)
++		tuicToken, err := handshakeState.TLS.ExportKeyingMaterial(string(userUUID[:]), []byte(password), 32)
+ 		if err != nil {
+ 			return E.Cause(err, "authentication: export keying material")
+ 		}
+@@ -260,6 +276,12 @@ func (s *serverSession[U]) handleUniStream(stream *quic.ReceiveStream) error {
+ 			return E.New("authentication: multiple authentication requests")
+ 		default:
+ 		}
++		if !s.sessions.Register(user, s.quicConn.Context(), func() {
++			s.cancel()
++			s.closeWithError(context.Canceled)
++		}) {
++			return E.New("authentication: user disabled")
++		}
+ 		s.authUser = user
+ 		close(s.authDone)
+ 		return nil

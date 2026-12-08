@@ -994,8 +994,16 @@ fn route_request(
         return plain_status(StatusCode::SERVICE_UNAVAILABLE, b"Service Unavailable\n");
     };
 
-    if !store::constant_time_hash_match(&auth.token_sha256, token) {
+    let Some(authorized) = auth.authorize(token) else {
         return plain_status(StatusCode::NOT_FOUND, b"Not Found\n");
+    };
+    if let store::AuthorizedSubscription::Isolated(id) = authorized {
+        let Ok(revocations) = crate::revocation::Revocations::load(&state.root) else {
+            return plain_status(StatusCode::SERVICE_UNAVAILABLE, b"Not Ready\n");
+        };
+        if revocations.status(id).is_some() {
+            return plain_status(StatusCode::NOT_FOUND, b"Not Found\n");
+        }
     }
 
     let Ok(Some(gen_meta)) = store::current_generation(&state.root) else {
@@ -1043,6 +1051,7 @@ fn route_request(
         accept,
         &config,
         &gen_meta,
+        authorized,
         &base_url,
         profile_title,
         snap.as_ref(),
@@ -1059,6 +1068,7 @@ fn serve_route(
     accept: Option<&str>,
     config: &Config,
     gen_meta: &GenerationMeta,
+    authorized: store::AuthorizedSubscription<'_>,
     base_url: &str,
     profile_title: &str,
     snap: Option<&TrafficSnapshot>,
@@ -1087,6 +1097,7 @@ fn serve_route(
         return serve_artifact(
             root,
             &gen_meta.id,
+            authorized,
             is_argo,
             format.filename,
             format.mime,
@@ -1110,10 +1121,11 @@ fn serve_route(
         .iter()
         .any(|format| format.id == "sing_box" && published(format));
     let render_index_resp = || {
-        let uri_txt = store::read_generation_file(root, &gen_meta.id, is_argo, "uri.txt")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let uri_txt =
+            store::read_subscription_file(root, &gen_meta.id, authorized, is_argo, "uri.txt")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
         let html = build_index_html(
             config,
             gen_meta,
@@ -1163,6 +1175,7 @@ fn serve_route(
                 with_vary(serve_artifact(
                     root,
                     &gen_meta.id,
+                    authorized,
                     is_argo,
                     format.filename,
                     format.mime,
@@ -1182,6 +1195,7 @@ fn serve_route(
 fn serve_artifact(
     root: &Path,
     gen_id: &str,
+    authorized: store::AuthorizedSubscription<'_>,
     is_argo: bool,
     file: &str,
     content_type: &str,
@@ -1190,7 +1204,7 @@ fn serve_artifact(
     web_url: Option<&str>,
     userinfo: Option<&str>,
 ) -> Response<Full<Bytes>> {
-    match store::read_generation_file(root, gen_id, is_argo, file) {
+    match store::read_subscription_file(root, gen_id, authorized, is_argo, file) {
         Ok(Some(text)) => build_sub_resp(
             StatusCode::OK,
             content_type,
@@ -1235,7 +1249,7 @@ fn build_sub_resp(
     let mut b = Response::builder()
         .status(status)
         .header("Content-Type", content_type)
-        .header("Cache-Control", "no-store")
+        .header("Cache-Control", "private, no-store")
         .header("X-Content-Type-Options", "nosniff")
         .header("X-Robots-Tag", "noindex, nofollow")
         .header("Connection", "close");
@@ -1529,6 +1543,101 @@ mod tests {
     use crate::apply;
     use hyper::body::Body;
 
+    #[tokio::test]
+    async fn scoped_authorization_never_falls_back_to_shared_or_another_bundle() {
+        use http_body_util::BodyExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = Config {
+            domain: "sub.example.com".into(),
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        cfg.argo.enabled = true;
+        cfg.argo.tunnel_domain = "tunnel.example.com".into();
+        cfg.argo.sub_domain = "argo.example.com".into();
+        cfg.save(root).unwrap();
+        crate::test_secrets::fixture(&cfg).save(root).unwrap();
+        apply::apply_all(root).unwrap();
+        crate::revocation::Revocations::initialize(root).unwrap();
+        let generation = store::current_generation(root).unwrap().unwrap();
+        let scoped_dir = root
+            .join(crate::config::VAR_DIR)
+            .join("generations")
+            .join(generation.id)
+            .join("subscriptions");
+        let first = "11111111111111111111111111111111";
+        let second = "22222222222222222222222222222222";
+        for (id, direct, argo) in [
+            (first, "first-only", "first-argo-only"),
+            (second, "second-only", "second-argo-only"),
+        ] {
+            let path = scoped_dir.join(id);
+            std::fs::create_dir_all(path.join("argo")).unwrap();
+            std::fs::write(path.join("clash.yaml"), direct).unwrap();
+            std::fs::write(path.join("argo/clash.yaml"), argo).unwrap();
+        }
+
+        let mut auth = store::ServeAuth {
+            // An old digest must not revive the old bundle in scoped mode.
+            token_sha256: vec![store::hash_token("revoked")],
+            scoped_tokens: Some(vec![
+                store::ScopedToken {
+                    token_sha256: store::hash_token("revoked"),
+                    subscription_id: first.into(),
+                },
+                store::ScopedToken {
+                    token_sha256: store::hash_token("keep"),
+                    subscription_id: second.into(),
+                },
+            ]),
+        };
+        store::write_serve_auth(root, &auth).unwrap();
+        let budget = Arc::new(Mutex::new(IpBudget::new()));
+        let direct = AppState::new(root.into(), ListenerKind::DirectHttps, Arc::clone(&budget));
+        let argo = AppState::new(root.into(), ListenerKind::ArgoLoopback, budget);
+        let get = |token: &str, path: &str, state: &AppState| {
+            route_request(
+                &Method::GET,
+                &format!("/sub/{token}/{path}"),
+                None,
+                None,
+                None,
+                state,
+                None,
+            )
+        };
+        for (state, body) in [(&direct, "first-only"), (&argo, "first-argo-only")] {
+            let response = get("revoked", "clash.yaml", state);
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["Cache-Control"], "private, no-store");
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                body
+            );
+        }
+
+        auth.scoped_tokens.as_mut().unwrap().remove(0);
+        store::write_serve_auth(root, &auth).unwrap();
+        for (state, body) in [(&direct, "second-only"), (&argo, "second-argo-only")] {
+            for path in ["", "clash.yaml", "index", "qr/clash.svg"] {
+                assert_eq!(get("revoked", path, state).status(), StatusCode::NOT_FOUND);
+            }
+            let response = get("keep", "clash.yaml", state);
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                body
+            );
+        }
+        std::fs::remove_file(scoped_dir.join(second).join("clash.yaml")).unwrap();
+        assert_eq!(
+            get("keep", "clash.yaml", &direct).status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
     #[test]
     fn rejects_invalid_tokens_and_query_params_and_serves_valid_and_argo_routes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1814,6 +1923,7 @@ mod tests {
         cfg.traffic.monthly_gb = 0.0;
         let gen_meta = GenerationMeta {
             id: "abcd1234".into(),
+            isolated_subscriptions: false,
             files: vec!["clash.yaml".into()],
             direct_nodes: vec!["vless-reality-pqc".into()],
             singbox_nodes: vec![],
@@ -1875,6 +1985,7 @@ mod tests {
             .collect();
         let gen_meta = GenerationMeta {
             id: "abcd1234".into(),
+            isolated_subscriptions: false,
             files: vec!["clash.yaml".into()],
             direct_nodes: vec!["vless-reality-pqc".into()],
             singbox_nodes: vec![],

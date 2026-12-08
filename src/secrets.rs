@@ -28,6 +28,50 @@ pub struct SubscriptionToken {
     pub name: String,
     pub token: String,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_credentials: Option<SubscriptionNodeCredentials>,
+}
+
+/// Per-subscription proxy authentication. Transport keys and paths belong to the
+/// inbound and are intentionally kept outside this record.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubscriptionNodeCredentials {
+    pub id: String,
+    pub reality_uuid: String,
+    pub xhttp_uuid: String,
+    pub anytls_password: String,
+    pub hysteria2_password: String,
+    pub tuic_uuid: String,
+    pub tuic_password: String,
+    pub argo_uuids: BTreeMap<String, String>,
+}
+
+impl SubscriptionNodeCredentials {
+    pub fn generate(config: &Config) -> Result<Self, SecretsError> {
+        let mut credentials = Self {
+            id: random_hex(16)?,
+            reality_uuid: random_uuid()?,
+            xhttp_uuid: random_uuid()?,
+            anytls_password: random_urlsafe(32)?,
+            hysteria2_password: random_urlsafe(32)?,
+            tuic_uuid: random_uuid()?,
+            tuic_password: random_urlsafe(32)?,
+            argo_uuids: BTreeMap::new(),
+        };
+        credentials.ensure_argo_identities(config)?;
+        Ok(credentials)
+    }
+
+    pub fn ensure_argo_identities(&mut self, config: &Config) -> Result<(), SecretsError> {
+        for ws in &config.argo.ws_inbounds {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                self.argo_uuids.entry(ws.id.clone())
+            {
+                entry.insert(random_uuid()?);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,6 +127,8 @@ pub struct ArgoWsSecret {
 #[serde(default)]
 pub struct Secrets {
     pub tokens: Vec<SubscriptionToken>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub isolated_subscriptions: bool,
     pub vless_reality_pqc: VlessRealitySecrets,
     pub vless_xhttp_pqc: VlessXhttpSecrets,
     pub anytls_tcp: AnytlsSecrets,
@@ -124,11 +170,12 @@ impl Secrets {
         config: &Config,
         xray_bin: Option<&Path>,
     ) -> Result<(), SecretsError> {
-        if self.tokens.is_empty() {
+        if self.tokens.is_empty() && !self.isolated_subscriptions {
             self.tokens.push(SubscriptionToken {
                 name: "default".into(),
                 token: random_urlsafe(32)?,
                 created_at: chrono::Utc::now().timestamp(),
+                node_credentials: None,
             });
         }
         if self.vless_reality_pqc.uuid.is_empty() {

@@ -57,7 +57,7 @@ pub(crate) fn compile_argo_ingress(
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
-use crate::secrets::Secrets;
+use crate::secrets::{Secrets, SubscriptionNodeCredentials};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CompileError {
@@ -236,6 +236,92 @@ pub fn compile_all(
     secrets: &Secrets,
 ) -> Result<CompiledDeployment, CompileError> {
     compile_all_for_target(root, root, config, secrets)
+}
+
+/// Render both entry points from the same subscription-specific identities.
+pub fn compile_subscription_clients(
+    root: &Path,
+    config: &Config,
+    secrets: &Secrets,
+    credentials: &SubscriptionNodeCredentials,
+) -> Result<(ClientBundle, Option<ClientBundle>), CompileError> {
+    let templates = client::ClientTemplates::load(root);
+    let preferred = config
+        .argo
+        .enabled
+        .then(|| client::load_argo_preferred_entries(root, config));
+    compile_subscription_clients_with_templates(
+        root,
+        config,
+        secrets,
+        credentials,
+        preferred.as_deref(),
+        &templates,
+    )
+}
+
+pub(crate) fn compile_subscription_clients_with_templates(
+    root: &Path,
+    config: &Config,
+    secrets: &Secrets,
+    credentials: &SubscriptionNodeCredentials,
+    preferred: Option<&[client::ArgoPreferredEntry]>,
+    templates: &client::ClientTemplates,
+) -> Result<(ClientBundle, Option<ClientBundle>), CompileError> {
+    let mut scoped = secrets.clone();
+    scoped.tokens.clear();
+    scoped
+        .vless_reality_pqc
+        .uuid
+        .clone_from(&credentials.reality_uuid);
+    scoped
+        .vless_xhttp_pqc
+        .uuid
+        .clone_from(&credentials.xhttp_uuid);
+    scoped
+        .anytls_tcp
+        .password
+        .clone_from(&credentials.anytls_password);
+    scoped
+        .hysteria2_hop
+        .password
+        .clone_from(&credentials.hysteria2_password);
+    scoped.tuic_bbr.uuid.clone_from(&credentials.tuic_uuid);
+    scoped
+        .tuic_bbr
+        .password
+        .clone_from(&credentials.tuic_password);
+    if config.argo.enabled {
+        for ws in &config.argo.ws_inbounds {
+            let secret = scoped
+                .argo_ws
+                .get_mut(&ws.id)
+                .ok_or_else(|| server::missing_argo_transport(ws))?;
+            secret.uuid = server::argo_uuid(credentials, ws)?.to_owned();
+        }
+    }
+
+    let direct = client::compile_direct_with_templates(root, config, &scoped, templates)?;
+    let argo = preferred
+        .map(|entries| {
+            client::compile_argo_clients_with_entries(config, &scoped, entries.to_vec(), templates)
+        })
+        .transpose()?;
+    Ok((direct, argo))
+}
+
+/// Build both core configurations with only the explicitly supplied identities.
+pub fn compile_subscription_servers(
+    config: &Config,
+    secrets: &Secrets,
+    certs: &CertPaths,
+    subscriptions: &[SubscriptionNodeCredentials],
+) -> Result<(Option<String>, Option<String>), CompileError> {
+    config.validate()?;
+    Ok((
+        server::compile_xray_server_with_users(config, secrets, certs, Some(subscriptions))?,
+        server::compile_singbox_server_with_users(config, secrets, certs, Some(subscriptions))?,
+    ))
 }
 
 pub fn compile_all_for_target(

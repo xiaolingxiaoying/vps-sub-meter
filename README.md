@@ -117,7 +117,7 @@ IP 模式的 HTTP 订阅仅监听本机，其中包含连接凭据和指纹。�
 
 `vsm status --json` 返回字节数、重置时间戳和当前批次。管理员可用 `vsm sub --json` 读取 `direct` 及可选的 `argo` 订阅链接。这些链接含私有凭据。用 `--token-name 名称` 选择指定设备，用 `--qr-format clash|sing-box|shadowrocket` 选择终端二维码格式。Argo Shadowrocket 二维码可用 `vsm sub --argo --qr-format shadowrocket` 输出。
 
-`vsm token list --json` 只输出脱敏列表。`vsm token add 名称` 新增凭据，`vsm token rotate` 轮换默认凭据，`vsm token revoke 名称` 吊销指定凭据。`vsm keys rotate --yes` 轮换节点密钥并应用，客户端随后需要刷新订阅。
+`vsm token list --json` 只输出脱敏列表。`vsm token add 名称` 新增凭据，`vsm token rotate` 轮换默认凭据，`vsm token revoke 名称` 吊销指定凭据。通过 `ly` 的 `2. 订阅凭据管理 (Token)` 安装签名可吊销内核（`/usr/local/lib/vps-sub-meter/revocable-cores.sh`）并执行 `vsm token isolate --yes` 后，每条订阅使用独立的节点凭据；吊销订阅会同步踢掉该订阅的已建立连接并使已导入节点失效，其他订阅不受影响（可通过 `vsm token status` 查看状态；当前 Argo 入站支持 Xray VLESS WS）。`vsm keys rotate --yes` 轮换节点密钥并应用，客户端随后需要刷新订阅。
 
 `vsm config show` 输出当前配置 JSON，`--defaults` 读取新装模板。`vsm config prepare` 生成并校验候选配置，可用 `--port anytls_tcp=24443` 指定单个节点端口。将 `.config` 字段交给 `vsm config apply` 可直接校验并应用，失败时恢复原配置。`vsm config write` 仅保存，覆盖已有主配置需要显式指定 `--replace`。
 

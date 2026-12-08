@@ -1,0 +1,327 @@
+diff --git a/cmd/sing-box/cmd_credential_control.go b/cmd/sing-box/cmd_credential_control.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0256243f1eb7a5e8cdf19dd11e5a2da5993032f7
+--- /dev/null
++++ b/cmd/sing-box/cmd_credential_control.go
+@@ -0,0 +1,111 @@
++package main
++
++import (
++	"context"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"os"
++	"path/filepath"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/log"
++)
++
++type credentialRevoker interface {
++	RevokeNamedUser(context.Context, string) error
++}
++
++type revokeRequest struct {
++	Inbound      string `json:"inbound"`
++	CredentialID string `json:"credential_id"`
++}
++
++func startCredentialControl(inbounds adapter.InboundManager) (*http.Server, error) {
++	path := os.Getenv("VSM_CREDENTIAL_SOCKET")
++	if path == "" {
++		return nil, nil
++	}
++	if !filepath.IsAbs(path) {
++		return nil, errors.New("credential socket requires an absolute path")
++	}
++	info, err := os.Lstat(filepath.Dir(path))
++	if err != nil {
++		return nil, err
++	}
++	if !info.IsDir() || info.Mode().Perm() != 0o700 {
++		return nil, errors.New("credential socket parent requires a private directory")
++	}
++	socket, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
++	if err != nil {
++		return nil, err
++	}
++	if err := os.Chmod(path, 0o600); err != nil {
++		_ = socket.Close()
++		return nil, err
++	}
++	server := &http.Server{
++		Handler:           credentialHandler(inbounds),
++		ReadHeaderTimeout: 2 * time.Second,
++		ReadTimeout:       3 * time.Second,
++		WriteTimeout:      7 * time.Second,
++		IdleTimeout:       3 * time.Second,
++		MaxHeaderBytes:    4096,
++	}
++	go func() {
++		if err := server.Serve(socket); !errors.Is(err, http.ErrServerClosed) {
++			log.Error("credential control stopped: ", err)
++		}
++	}()
++	return server, nil
++}
++
++func credentialHandler(inbounds adapter.InboundManager) http.Handler {
++	mux := http.NewServeMux()
++	mux.HandleFunc("GET /v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
++		supported := make(map[string]string)
++		for _, inbound := range inbounds.Inbounds() {
++			if _, ok := inbound.(credentialRevoker); ok {
++				supported[inbound.Tag()] = inbound.Type()
++			}
++		}
++		w.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(w).Encode(supported)
++	})
++	mux.HandleFunc("POST /v1/revoke", func(w http.ResponseWriter, r *http.Request) {
++		var request revokeRequest
++		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
++		dec.DisallowUnknownFields()
++		if dec.Decode(&request) != nil || dec.Decode(new(any)) != io.EOF ||
++			len(request.CredentialID) != 32 || len(request.Inbound) == 0 || len(request.Inbound) > 128 {
++			http.Error(w, "invalid credential selector", http.StatusBadRequest)
++			return
++		}
++		if _, err := hex.DecodeString(request.CredentialID); err != nil {
++			http.Error(w, "invalid credential selector", http.StatusBadRequest)
++			return
++		}
++		inbound, available := inbounds.Get(request.Inbound)
++		revoker, supported := inbound.(credentialRevoker)
++		if !available || !supported {
++			http.Error(w, "unsupported inbound", http.StatusNotFound)
++			return
++		}
++		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
++		defer cancel()
++		if err := revoker.RevokeNamedUser(ctx, request.CredentialID); err != nil {
++			http.Error(w, "credential drain pending", http.StatusServiceUnavailable)
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(w).Encode(struct {
++			Revoked bool `json:"revoked"`
++			revokeRequest
++		}{true, request})
++	})
++	return mux
++}
+diff --git a/cmd/sing-box/cmd_credential_control_test.go b/cmd/sing-box/cmd_credential_control_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d172b028f672ec553d288f683303c5b5e23a5dc5
+--- /dev/null
++++ b/cmd/sing-box/cmd_credential_control_test.go
+@@ -0,0 +1,118 @@
++package main
++
++import (
++	"context"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"testing"
++
++	"github.com/sagernet/sing-box/adapter"
++)
++
++type testInbounds struct {
++	adapter.InboundManager
++	items []adapter.Inbound
++}
++
++func (m *testInbounds) Inbounds() []adapter.Inbound { return m.items }
++func (m *testInbounds) Get(tag string) (adapter.Inbound, bool) {
++	for _, item := range m.items {
++		if item.Tag() == tag {
++			return item, true
++		}
++	}
++	return nil, false
++}
++
++type testRevoker struct {
++	adapter.Inbound
++	tag   string
++	calls []string
++}
++
++func (c *testRevoker) Tag() string  { return c.tag }
++func (c *testRevoker) Type() string { return "tuic" }
++func (c *testRevoker) RevokeNamedUser(_ context.Context, id string) error {
++	c.calls = append(c.calls, id)
++	return nil
++}
++
++func TestCredentialControlOnlyCallsSelectedInbound(t *testing.T) {
++	first := &testRevoker{tag: "target"}
++	other := &testRevoker{tag: "other"}
++	control := credentialHandler(&testInbounds{items: []adapter.Inbound{first, other}})
++	validID := "aabbccddeeff11223344556677889900"
++	for _, test := range []struct {
++		body   string
++		status int
++	}{
++		{`{"inbound":"missing","credential_id":"` + validID + `"}`, http.StatusNotFound},
++		{`{"inbound":"target","credential_id":"fake"}`, http.StatusBadRequest},
++		{`{"inbound":"target","credential_id":"` + validID + `"}{}`, http.StatusBadRequest},
++		{`{"inbound":"target","credential_id":"` + validID + `"}`, http.StatusOK},
++	} {
++		response := httptest.NewRecorder()
++		control.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/revoke", strings.NewReader(test.body)))
++		if response.Code != test.status {
++			t.Fatalf("got HTTP %d, expected %d", response.Code, test.status)
++		}
++		if test.status == http.StatusOK && !strings.Contains(response.Body.String(), validID) {
++			t.Fatal("acknowledgment omitted credential id")
++		}
++	}
++	if len(first.calls) != 1 || first.calls[0] != validID || len(other.calls) != 0 {
++		t.Fatal("operation was routed to the wrong inbound or credential")
++	}
++}
++
++func TestCredentialControlBindsPrivateUnixSocket(t *testing.T) {
++	if runtime.GOOS == "windows" {
++		t.Skip("Unix permissions are required")
++	}
++	directory, err := os.MkdirTemp("", "vsm-api.")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(directory)
++	path := filepath.Join(directory, "control.sock")
++	t.Setenv("VSM_CREDENTIAL_SOCKET", path)
++	if err := os.Chmod(directory, 0o750); err != nil {
++		t.Fatal(err)
++	}
++	if control, err := startCredentialControl(&testInbounds{}); err == nil {
++		control.Close()
++		t.Fatal("credential control accepted a shared directory")
++	}
++	if err := os.Chmod(directory, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	control, err := startCredentialControl(&testInbounds{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer control.Close()
++	info, err := os.Lstat(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0o600 {
++		t.Fatal("credential socket is not private")
++	}
++	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++		return (&net.Dialer{}).DialContext(ctx, "unix", path)
++	}}
++	defer transport.CloseIdleConnections()
++	resp, err := (&http.Client{Transport: transport}).Get("http://unix/v1/capabilities")
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		t.Fatalf("capability query returned HTTP %d", resp.StatusCode)
++	}
++}
+diff --git a/cmd/sing-box/cmd_run.go b/cmd/sing-box/cmd_run.go
+index fecd99a0c69c8307806944535d9c7219a3e66558..082d24c0432abb065a1b8b37521e1096d258379f 100644
+--- a/cmd/sing-box/cmd_run.go
++++ b/cmd/sing-box/cmd_run.go
+@@ -192,6 +192,12 @@ func run() error {
+ 		if createErr != nil {
+ 			return createErr
+ 		}
++		mgmt, err := startCredentialControl(instance.Inbound())
++		if err != nil {
++			cancel()
++			_ = instance.Close()
++			return E.Cause(err, "start credential control")
++		}
+ 		runtimeDebug.FreeOSMemory()
+ 		for {
+ 			osSignal := <-osSignals
+@@ -202,6 +208,9 @@ func run() error {
+ 					continue
+ 				}
+ 			}
++			if mgmt != nil {
++				_ = mgmt.Close()
++			}
+ 			cancel()
+ 			closeCtx, closed := context.WithCancel(context.Background())
+ 			go closeMonitor(closeCtx)
+diff --git a/protocol/anytls/inbound.go b/protocol/anytls/inbound.go
+index 54c53d18e969c991d8a5d8e3b7c39ba8285577e5..3ca94497f9166633a75f55c671db6a96d6c9034c 100644
+--- a/protocol/anytls/inbound.go
++++ b/protocol/anytls/inbound.go
+@@ -117,6 +117,10 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
+ 
+ type inboundHandler Inbound
+ 
++func (h *Inbound) RevokeNamedUser(ctx context.Context, id string) error {
++	return h.service.RevokeUser(ctx, id)
++}
++
+ func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+ 	var metadata adapter.InboundContext
+ 	metadata.Inbound = h.Tag()
+diff --git a/protocol/hysteria2/inbound.go b/protocol/hysteria2/inbound.go
+index 8fd73329be23c003009d8a952ffe9207bdbaa300..7f040a2b0c616ad4af5a0e70e2c6e13fca7c97d0 100644
+--- a/protocol/hysteria2/inbound.go
++++ b/protocol/hysteria2/inbound.go
+@@ -224,6 +224,17 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 	return inbound, nil
+ }
+ 
++func (h *Inbound) RevokeNamedUser(ctx context.Context, id string) error {
++	for index, name := range h.userNameList {
++		if name == id {
++			if err := h.service.RevokeUser(ctx, index); err != nil {
++				return err
++			}
++		}
++	}
++	return nil
++}
++
+ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+ 	ctx = log.ContextWithNewID(ctx)
+ 	var metadata adapter.InboundContext
+diff --git a/protocol/tuic/inbound.go b/protocol/tuic/inbound.go
+index eec5bcb958faa1f7ac0c69094c0f602bdc43c719..a42247fe4246477d1ffacd11c2929ae9ef958dae 100644
+--- a/protocol/tuic/inbound.go
++++ b/protocol/tuic/inbound.go
+@@ -109,6 +109,17 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 	return inbound, nil
+ }
+ 
++func (h *Inbound) RevokeNamedUser(ctx context.Context, id string) error {
++	for index, name := range h.userNameList {
++		if name == id {
++			if err := h.server.RevokeUser(ctx, index); err != nil {
++				return err
++			}
++		}
++	}
++	return nil
++}
++
+ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+ 	ctx = log.ContextWithNewID(ctx)
+ 	var metadata adapter.InboundContext

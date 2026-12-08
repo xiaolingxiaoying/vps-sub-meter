@@ -12,6 +12,7 @@ pub fn fixture(config: &Config) -> Secrets {
         name: "default".into(),
         token: "test_token_0123456789abcdef0123456789".into(),
         created_at: 1_700_000_000,
+        node_credentials: None,
     });
     let (priv_k, pub_k) = generate_x25519().unwrap();
     s.vless_reality_pqc = VlessRealitySecrets {

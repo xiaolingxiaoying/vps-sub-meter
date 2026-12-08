@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# usage: generate-manifest.sh OWNER/REPO TAG ARCH BIN_FILE BUNDLE_FILE OUTPUT
-if [[ "$#" -ne 6 ]]; then
-  echo "usage: generate-manifest.sh OWNER/REPO TAG ARCH BIN_FILE BUNDLE_FILE OUTPUT" >&2
+# usage: generate-manifest.sh OWNER/REPO TAG ARCH BIN_FILE BUNDLE_FILE OUTPUT [CORE_BUNDLE]
+if [[ "$#" -ne 6 && "$#" -ne 7 ]]; then
+  echo "usage: generate-manifest.sh OWNER/REPO TAG ARCH BIN_FILE BUNDLE_FILE OUTPUT [CORE_BUNDLE]" >&2
   exit 2
 fi
 
@@ -13,6 +13,7 @@ arch=$3
 bin_file=$4
 bundle_file=$5
 output=$6
+core_bundle=${7:-}
 
 signing_key=${VSM_SIGNING_KEY:-${SBCTL_SIGNING_KEY:?set VSM_SIGNING_KEY or SBCTL_SIGNING_KEY}}
 pub_hex=${VSM_RELEASE_PUBLIC_KEY_HEX:-${SBCTL_RELEASE_PUBLIC_KEY_HEX:-}}
@@ -35,6 +36,13 @@ jq -n \
   --arg bundle_sha "$bundle_sha" \
   '{schema:$schema,vps_sub_meter:{version:$ver,url:$bin_url,sha256:$bin_sha},bundle:{version:$ver,url:$bundle_url,sha256:$bundle_sha}}' \
   > "$work/unsigned.json"
+
+if [[ -n $core_bundle ]]; then
+  core_sha=$(sha256sum "$core_bundle" | awk '{print $1}')
+  jq --arg url "$base/revocable-cores-linux-$arch.tar.gz" --arg sha "$core_sha" \
+    '. + {revocable_cores:{url:$url,sha256:$sha}}' "$work/unsigned.json" > "$work/with-cores.json"
+  mv -f -- "$work/with-cores.json" "$work/unsigned.json"
+fi
 
 jq -S -c 'del(.signature)' "$work/unsigned.json" | tr -d '\r\n' > "$work/canonical.json"
 
