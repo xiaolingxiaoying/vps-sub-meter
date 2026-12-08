@@ -16,13 +16,13 @@
 
 日常直连优先选 `vless-reality-pqc`。UDP 通畅且线路延迟较高或有丢包时，可以对比 `hysteria2-hop` 的下载吞吐。需要接入 HTTPS 反代或 CDN 时，优先考虑 `vless-xhttp-pqc`。`anytls-tcp` 可作 TCP 备用，常转发游戏或语音 UDP 时可对比 `tuic-bbr` 的延迟和抖动。
 
-新装向导可使用模板默认端口、随机端口，或逐个手动输入端口。随机方案让 `vless-reality-pqc` 优先使用可用的 `443/tcp`，其余节点使用 `20000–29999`。域名模式下 REALITY 可与订阅 HTTPS 通过 SNI 复用 `443/tcp`。已有部署可通过 `ly` 的 `11. 节点端口设置` 修改单个节点、套用模板或重新随机分配。证书管理采用纯 Shell `acme.sh`，新装部署无需 Python 依赖。
+新装向导可使用模板默认端口、随机端口，或逐个手动输入端口。随机方案让 `vless-reality-pqc` 优先使用可用的 `443/tcp`，其余节点使用 `20000–29999`。域名模式下 REALITY 可与订阅 HTTPS 通过 SNI 复用 `443/tcp`。已有部署可通过 `ly` → `4. 节点、端口与伪装` 启停节点、切换单/双核预设、修改单个节点端口、重置默认/随机端口或修改 REALITY 伪装域名（`decoy_sni`）。证书管理采用纯 Shell `acme.sh`，新装部署无需 Python 依赖。
 
 REALITY 新装默认 SNI 是 `www.icloud.com`。可将 `/usr/local/lib/vps-sub-meter/defaults/default-config.toml` 复制到 `/etc/vps-sub-meter/templates/`，编辑 `[nodes.vless_reality_pqc]` 的 `decoy_sni` 来调整新装默认值。已有部署可编辑主配置中的同一字段，运行 `vsm apply` 后刷新客户端订阅。
 
-另可选原生集成 **Cloudflare Argo 隧道优选订阅**。无域名直连 IP 模式可同时启用 Argo。本机订阅使用 `http://127.0.0.1:<http_fallback_port>/sub/…`，可通过 SSH 转发访问。公网 Argo 订阅使用 `https://<argo.sub_domain>/sub/…`，两个链接分别提供各自的节点配置。`ly` 的 `2. 查看订阅与二维码` 可选直连或 Argo，再选客户端格式。`7. 管理 Argo 隧道` 可检查本机与公网订阅。Argo 节点和订阅域名的 DNS 需指向该隧道，域名相同时本机生成的回源规则按 URL 路径分流。若在 Cloudflare 控制台配置了回源规则，也应将 `/sub/…` 指向 Argo 订阅回源端口，并将节点 WebSocket 路径指向对应 WS 入站。
+另可选原生集成 **Cloudflare Argo 隧道优选订阅**。无域名直连 IP 模式可同时启用 Argo。本机订阅使用 `http://127.0.0.1:<http_fallback_port>/sub/…`，可通过 SSH 转发访问。公网 Argo 订阅使用 `https://<argo.sub_domain>/sub/…`，两个链接分别提供各自的节点配置。`ly` 的 `1. 订阅与二维码` 可选直连或 Argo，再选客户端格式。`6. Argo 隧道与优选 IP` 可检查本机与公网订阅。Argo 节点和订阅域名的 DNS 需指向该隧道，域名相同时本机生成的回源规则按 URL 路径分流。若在 Cloudflare 控制台配置了回源规则，也应将 `/sub/…` 指向 Argo 订阅回源端口，并将节点 WebSocket 路径指向对应 WS 入站。
 
-在 `ly` → `7. 管理 Argo 隧道` → `1. 配置并启用` 或 `5. 更新优选 IP` 中，可用逗号或空格分隔多个公网 IPv4 地址。回车保留当前设置，输入 `清空` 仅使用隧道域名，输入 `文件` 则从 `preferred_ips_file` 读取（默认 `/etc/vps-sub-meter/argo-ips.txt`）。文件支持混用换行、空格、制表符和中英文逗号，`#` 后的行内内容视为注释。文件内的有效公网 IPv4 会按首次出现的顺序去重，项目不限制优选 IP 的数量。更新文件或直接编辑 `config.toml` 中 `[argo]` 下的 `preferred_ips` 后，运行 `vsm apply` 使变更生效。
+在 `ly` → `6. Argo 隧道与优选 IP` → `1. 配置并启用 Argo 隧道` 或 `3. 优选 IP 管理`（查看 / 覆盖 / 追加 / 清空）中，可用逗号或空格分隔多个公网 IPv4 地址。回车保留当前设置，输入 `清空` 仅使用隧道域名，默认从 `preferred_ips_file` 读取（`/etc/vps-sub-meter/argo-ips.txt`）。文件支持混用换行、空格、制表符和中英文逗号，`#` 后的行内内容视为注释。文件内的有效公网 IPv4 会按首次出现的顺序去重，项目不限制优选 IP 的数量。更新文件或直接编辑 `config.toml` 中 `[argo]` 下的 `preferred_ips` 后，运行 `vsm apply` 使变更生效。
 
 ## 快速安装与全版本平滑升级
 
@@ -59,7 +59,7 @@ sudo /usr/local/lib/vps-sub-meter/upgrade.sh
 - 发行默认模板随程序更新，可从 `/usr/local/lib/vps-sub-meter/defaults/` 复制到 `/etc/vps-sub-meter/templates/` 定制。与发行模板一致的旧副本会自动迁回发行默认值，已定制的模板会保留。
 - 密钥仓库：`/etc/vps-sub-meter/secrets.json`（`0600 root:root`，绝不进入订阅目录）
 - 外置客户端模板位于 `/etc/vps-sub-meter/templates/{mihomo.yaml, sing-box.json}`。Mihomo 的 `proxies`、`proxy-groups` 和 sing-box 的 `outbounds` 由生成器填充。路由保留模板规则并插入协议必需规则。
-- 可在 `ly` 的「更新 vps-sub-meter」菜单单独更新 sing-box 订阅模板。模板默认跟随 VPS 内核版本，也可指定客户端版本。详见[升级指南](docs/upgrade.md#单独更新-sing-box-订阅模板)。
+- 可在 `ly` → `9. 更新、模板与卸载` → `3. 管理 sing-box 订阅模板` 单独更新模板或固定客户端版本。模板默认跟随 VPS 内核版本，也可指定客户端版本。详见[升级指南](docs/upgrade.md#单独更新-sing-box-订阅模板)。
 - 运维脚本库：`/usr/local/lib/vps-sub-meter/{cores.sh, cert.sh, net.sh, argo.sh, upgrade.sh, uninstall.sh, migrate_legacy.py, migrate-sbctl.sh}`
 - 已生效配置和订阅批次位于 `/var/lib/vps-sub-meter/{applied-config.json,current.json,generations/}`，同目录保存证书及授权摘要，流量账本位于 `runtime/traffic-state.json`。
 
@@ -77,7 +77,7 @@ sudo /usr/local/lib/vps-sub-meter/upgrade.sh
 
 可通过交互菜单或独立卸载脚本清理（默认保留 `/etc/letsencrypt/live/*` 与 `/root/.acme.sh` 证书，并在彻底卸载前自动备份配置与流量账本至 `/root/vsm-uninstall-backup-*.tar.gz`）：
 
-- 交互菜单：运行 `ly` → 选择 `9. 卸载 vps-sub-meter`（菜单同时内置内核更新、`6. 配置 / 切换域名 (HTTPS)` 与 Argo 隧道管理）
+- 交互菜单：运行 `ly` → `9. 更新、模板与卸载` → `4. 卸载 vps-sub-meter`（菜单同时内置内核更新、`5. 域名与证书管理` 与 `6. Argo 隧道与优选 IP`）
 - 本地卸载：
   ```bash
   sudo bash /usr/local/lib/vps-sub-meter/uninstall.sh
@@ -101,9 +101,9 @@ vsm recover            # 恢复中断的本地部署
 vsm traffic checkpoint # 立即刷新流量账本到磁盘
 ```
 
-运行 `ly`，选择 `10. 流量账期与校准`，可修改月流量上限、每月重置日、时间和时区，也可校准已用上传和下载或立即保存流量账本。修改重置日程时保留本期已用流量。
+运行 `ly`，选择 `3. 流量账期与校准`，可修改月流量上限、每月重置日、时间和时区，也可校准已用上传和下载或立即保存流量账本。修改重置日程时保留本期已用流量。
 
-`ly` 的 `12. 证书管理` 显示当前证书的签发者和有效期，也可续期、同步或申请域名证书。IP 模式可补齐自签证书并重新发布订阅。
+`ly` 的 `5. 域名与证书管理` 显示当前证书的签发者和有效期，也可绑定/更换域名、切换外部证书或纯 IP 模式、续期/同步证书及开关自动续期。IP 模式可补齐自签证书并重新发布订阅。
 
 域名模式使用常规 TLS 证书验证。IP 模式在 Mihomo 配置中固定服务器证书的 SHA-256 指纹，在 sing-box 配置中固定证书公钥的 SHA-256 指纹。XHTTP 分享链接使用 `pcs`，Hysteria2 链接使用 `pinSHA256`，需要客户端支持对应字段。IP 模式的 AnyTLS、TUIC 节点通过带指纹的 Mihomo 或 sing-box 完整配置发布。
 

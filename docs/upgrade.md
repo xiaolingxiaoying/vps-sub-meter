@@ -41,7 +41,7 @@ sudo bash /usr/local/lib/vps-sub-meter/upgrade.sh --force-templates
 
 ### 单独更新 sing-box 订阅模板
 
-`ly` →「更新 vps-sub-meter」→「仅更新 sing-box 订阅模板」从最新签名发行包获取模板，并通过当前安装的 `vsm apply` 发布。也可直接运行：
+`ly` →「9. 更新、模板与卸载」→「3. 管理 sing-box 订阅模板」→「1. 从最新签名发行包更新 sing-box 订阅模板」从最新签名发行包获取模板，并通过当前安装的 `vsm apply` 发布。也可直接运行：
 
 ```bash
 sudo bash /usr/local/lib/vps-sub-meter/upgrade.sh --templates-only
@@ -57,7 +57,7 @@ sudo bash /usr/local/lib/vps-sub-meter/cores.sh template
 
 ## 四、与现有 HTTPS 网站共用主机
 
-在 `ly` 的域名菜单或面板的「域名与 HTTPS」中选外部证书，输入已有证书及私钥的绝对路径。为订阅选一个空闲的 HTTPS 端口，例如 8443。若网站占用 443，也为 REALITY 等启用的节点选择空闲端口。确认前查看部署预览，应用后用 `vsm sub` 获取带新端口的订阅链接和二维码。
+在 `ly` →「5. 域名与证书管理」中选外部证书，输入已有证书及私钥的绝对路径。为订阅选一个空闲的 HTTPS 端口，例如 8443。若网站占用 443，也为 REALITY 等启用的节点选择空闲端口。确认前查看部署预览，应用后用 `vsm sub` 获取带新端口的订阅链接和二维码。
 
 外部证书模式关闭项目的 ACME HTTP-01 监听与续期 timer。项目校验证书后发布仅供项目服务读取的副本。证书由原有组件继续续期，续期成功后用以下命令刷新项目副本。命令会使用主配置中保存的证书路径。
 

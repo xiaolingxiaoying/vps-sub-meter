@@ -286,11 +286,11 @@ fn run(root: &Path, command: Commands) -> Result<(), String> {
             if apply::has_pending_changes(root, &cfg, gen_meta.as_ref()) {
                 if gen_meta.is_some() {
                     println!(
-                        "配置状态: 检测到主配置与当前已发布批次不一致，请运行 vsm apply 或在 ly 选择「8. 应用配置」生效"
+                        "配置状态: 检测到主配置与当前已发布批次不一致，请运行 vsm apply 或在 ly 选择「7 → 1. 应用当前配置」（或按 a）生效"
                     );
                 } else {
                     println!(
-                        "配置状态: 尚未发布订阅批次，请运行 vsm apply 或在 ly 选择「8. 应用配置」生效"
+                        "配置状态: 尚未发布订阅批次，请运行 vsm apply 或在 ly 选择「7 → 1. 应用当前配置」（或按 a）生效"
                     );
                 }
             }
@@ -309,7 +309,7 @@ fn run(root: &Path, command: Commands) -> Result<(), String> {
                 };
                 let reason = rec.error.as_deref().unwrap_or("未知错误");
                 println!(
-                    "证书续期告警: 最近续期失败（{when}，连续失败 {} 次）：{reason}；请运行 ly 选择「12. 证书管理」查看或重试",
+                    "证书续期告警: 最近续期失败（{when}，连续失败 {} 次）：{reason}；请运行 ly 选择「5. 域名与证书管理」查看或重试",
                     rec.consecutive_failures
                 );
             }

@@ -384,7 +384,7 @@ fn bash_menu_cancels_before_writes_and_reuses_previewed_ports() {
     };
 
     let inputs = [
-        "1\n",
+        "i\n",
         "3\n",
         "sub.example.com\n",
         "203.0.113.20\n",
@@ -429,21 +429,21 @@ fn bash_menu_cancels_before_writes_and_reuses_previewed_ports() {
     }
     assert!(sandbox.root().join(CURRENT_REL).exists());
 
-    let output = run_menu("1\n\n\n\n\n\n\n\n0\n");
+    let output = run_menu("i\n\n\n\n\n\n\n\n0\n");
     assert!(output.status.success());
     assert_eq!(sandbox.json(&["config", "show"]), config);
 
-    let cancelled = run_menu("99\n13\n11\n8\n3\n36041\n0\n0\n0\n");
+    let cancelled = run_menu("99\n4\n3\n8\n3\n36041\n0\n0\n0\n0\n");
     assert!(cancelled.status.success());
     let prompts = String::from_utf8_lossy(&cancelled.stderr);
-    assert!(prompts.contains("请输入 0–14 之间的编号"));
-    assert!(prompts.contains("请输入 0–7 之间的编号"));
+    assert!(prompts.contains("请输入 0–9 之间的编号"));
+    assert!(prompts.contains("请输入 0–5 之间的编号"));
     let screen = String::from_utf8_lossy(&cancelled.stdout);
     assert!(screen.contains("端口预览"));
     assert!(!screen.contains('\u{1b}'));
     assert_eq!(sandbox.json(&["config", "show"]), config);
-    // Test level-3 completion returning to level-2 submenu: change port 3 -> 36041, then immediately change port 4 -> 36042, then 0 -> 0
-    let changed = run_menu("11\n3\n36041\n1\n4\n36042\n1\n0\n0\n");
+    // Test level-3 completion returning to level-2 submenu: change port 3 -> 36041, then immediately change port 4 -> 36042, then 0 -> 0 -> 0
+    let changed = run_menu("4\n3\n3\n36041\n1\n4\n36042\n1\n0\n0\n0\n");
     assert!(changed.status.success());
     let mut expected = config;
     expected["nodes"]["anytls_tcp"]["port"] = json!(36041);
@@ -521,7 +521,7 @@ fn bash_menu_configures_argo_preferred_ips_and_keeps_file_mode_available() {
 
     // Cancelling at confirmation rolls back preferred_ips_file and leaves config untouched
     let setup =
-        "7\n1\ntest-token\ntunnel.example.com\nargo.example.com\n104.17.0.1#HK，104.16.0.1#US\n";
+        "6\n1\ntest-token\ntunnel.example.com\nargo.example.com\n104.17.0.1#HK，104.16.0.1#US\n";
     run_menu(&format!("{setup}0\n0\n0\n"));
     assert_eq!(sandbox.json(&["config", "show"]), config);
     assert!(!sandbox.root().join(CURRENT_REL).exists());
@@ -545,25 +545,26 @@ fn bash_menu_configures_argo_preferred_ips_and_keeps_file_mode_available() {
 
     let generation = sandbox.file(CURRENT_REL);
     // Invalid IP is rejected before touching file or generation; returns to submenu
-    let invalid = run_menu("7\n5\n\n5\n127.0.0.1\n0\n0\n");
+    let invalid = run_menu("6\n3\n2\n127.0.0.1\n0\n0\n0\n");
     assert!(invalid.contains("Argo 优选 IP 必须是公网 IPv4 地址"));
     assert_eq!(sandbox.json(&["config", "show"]), configured);
     assert_eq!(sandbox.file(CURRENT_REL), generation);
 
     // 清空 clears preferred_ips_file -> fallback domain only
-    run_menu("7\n5\n清空\n1\n0\n0\n");
+    run_menu("6\n3\n4\n1\n0\n0\n0\n");
     assert!(sandbox.json(&["config", "show"])["argo"]["preferred_ips"].is_null());
     assert_servers_and_names(
         &["tunnel.example.com"],
         &["tunnel.example.com [vless-ws-tls]"],
     );
 
-    // Updating IPs inside submenu returns to submenu so option 5 can be invoked again cleanly
-    run_menu("7\n5\n104.18.0.1#JP\n1\n0\n0\n");
+    // Updating IPs inside submenu returns to submenu so append (3) can be invoked next
+    run_menu("6\n3\n2\n104.18.0.1#JP\n1\n3\n104.19.0.1#SG\n1\n0\n0\n0\n");
     assert_servers_and_names(
-        &["104.18.0.1", "tunnel.example.com"],
+        &["104.18.0.1", "104.19.0.1", "tunnel.example.com"],
         &[
             "JP 104.18.0.1 [vless-ws-tls]",
+            "SG 104.19.0.1 [vless-ws-tls]",
             "tunnel.example.com [vless-ws-tls]",
         ],
     );
@@ -612,18 +613,18 @@ fn bash_menu_updates_traffic_schedule_without_losing_usage() {
         output
     };
 
-    let calibration = run_menu("10\n2\n0.0\n2.5\n1\n0\n0\n");
+    let calibration = run_menu("3\n2\n0.0\n2.5\n1\n0\n0\n");
     assert!(String::from_utf8_lossy(&calibration.stdout).contains("已校准"));
     sandbox.write("sys/class/net/eth0/statistics/rx_bytes", "1300");
     let before = sandbox.json(&["status", "--json"]);
     let original_state = sandbox.file(TRAFFIC_REL);
-    run_menu("10\n1\n0.0\n23\n09:45\nUTC\nAsia/Tokyo\n0\n0\n0\n");
-    let invalid = run_menu("10\n1\n0.0\n23\n09:45\nInvalid/Zone\nAsia/Tokyo\n1\n0\n0\n");
+    run_menu("3\n1\n0.0\n23\n09:45\nUTC\nAsia/Tokyo\n0\n0\n0\n");
+    let invalid = run_menu("3\n1\n0.0\n23\n09:45\nInvalid/Zone\nAsia/Tokyo\n1\n0\n0\n");
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("不是有效 IANA 时区"));
     assert_eq!(sandbox.file(TRAFFIC_REL), original_state);
     assert_eq!(sandbox.json(&["config", "show"]), config);
 
-    let changed = run_menu("10\n1\n0.0\n23\n09:45\nUTC\nAsia/Tokyo\n1\n0\n0\n");
+    let changed = run_menu("3\n1\n0.0\n23\n09:45\nUTC\nAsia/Tokyo\n1\n0\n0\n");
     assert!(String::from_utf8_lossy(&changed.stdout).contains("流量设置已生效"));
     let after = sandbox.json(&["status", "--json"]);
     assert_eq!(after["traffic"]["upload_bytes"], 300);
@@ -641,7 +642,7 @@ fn bash_menu_updates_traffic_schedule_without_losing_usage() {
     assert_eq!(sandbox.json(&["config", "show"])["nodes"], config["nodes"]);
     assert!(!sandbox.root().join(CURRENT_REL).exists());
 
-    let checkpoint = run_menu("10\n3\n1\n0\n0\n");
+    let checkpoint = run_menu("3\n3\n1\n0\n0\n");
     assert!(String::from_utf8_lossy(&checkpoint.stdout).contains("已保存流量账本"));
     assert_eq!(
         sandbox.json(&["status", "--json"])["traffic"],
@@ -702,13 +703,13 @@ fn bash_menu_domain_config_switches_ip_http_to_https() {
     };
 
     // Pure IP must be rejected when binding domain for HTTPS
-    let rejected = run_menu("6\n1\n203.0.113.20\n0\n0\n");
+    let rejected = run_menu("5\n1\n203.0.113.20\n0\n0\n");
     assert!(rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("不能为纯 IP"));
     assert_eq!(sandbox.json(&["config", "show"])["domain"], "");
 
     // Valid domain switches subscription from HTTP fallback to HTTPS while preserving ports
-    let switched = run_menu("6\n1\nsub.example.com\n\n1\n0\n0\n");
+    let switched = run_menu("5\n1\nsub.example.com\n\n1\n0\n0\n");
     assert!(
         switched.status.success(),
         "{}",
@@ -1004,7 +1005,7 @@ fn bash_menu_requires_initialized_for_keys_rotate_and_apply() {
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
     symlink(env!("CARGO_BIN_EXE_vps-sub-meter"), executable).unwrap();
 
-    for choice in ["4\n0\n", "8\n0\n"] {
+    for choice in ["8\n5\n0\n", "7\n1\n0\n", "a\n0\n"] {
         let mut process = Command::new("/bin/bash")
             .arg(&script)
             .arg("--root")
@@ -1032,6 +1033,98 @@ fn bash_menu_requires_initialized_for_keys_rotate_and_apply() {
             "choice={choice:?} should fail before confirm: {stderr}"
         );
     }
+}
+
+#[test]
+fn config_prepare_supports_decoy_sni_and_rejects_invalid_hostname() {
+    let sandbox = Sandbox::new();
+    let prep = sandbox.prepare(&["--decoy-sni", "www.apple.com", "--ports", "keep"]);
+    assert_eq!(
+        prep["config"]["nodes"]["vless_reality_pqc"]["decoy_sni"],
+        "www.apple.com"
+    );
+    let invalid = sandbox.cli(
+        &[
+            "config",
+            "prepare",
+            "--domain",
+            "sub.example.com",
+            "--decoy-sni",
+            "not valid host!",
+        ],
+        None,
+    );
+    assert!(!invalid.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_menu_external_cert_and_node_controls_work_and_cancel_cleanly() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = Sandbox::new();
+    let script_path = "usr/local/lib/vps-sub-meter/ly.sh";
+    sandbox.write(script_path, include_str!("../scripts/ly.sh"));
+    let executable = sandbox.root().join("usr/local/bin/vps-sub-meter");
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    symlink(env!("CARGO_BIN_EXE_vps-sub-meter"), executable).unwrap();
+
+    let mut cfg =
+        sandbox.prepare(&["--preset", "singbox-only", "--ports", "keep"])["config"].clone();
+    cfg["domain"] = json!("sub.example.com");
+    cfg["public_ip"] = json!("203.0.113.20");
+    sandbox.ok(&["config", "write"], Some(&cfg));
+    sandbox.ok(&["apply"], None);
+
+    let run_menu = |input: &str| -> Output {
+        let mut process = Command::new("/bin/bash")
+            .arg(sandbox.root().join(script_path))
+            .arg("--root")
+            .arg(sandbox.root())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        process
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        process.wait_with_output().unwrap()
+    };
+
+    // 1. 外部证书模式流程验证 ask_port 可正常输入并在最终确认前通过 0 取消不写盘
+    let ext_cancel = run_menu(
+        "5\n2\nsub.example.com\n8443\n/etc/ssl/fullchain.pem\n/etc/ssl/privkey.pem\n0\n0\n0\n",
+    );
+    assert!(
+        ext_cancel.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ext_cancel.stderr)
+    );
+    let ext_stderr = String::from_utf8_lossy(&ext_cancel.stderr);
+    assert!(!ext_stderr.contains("command not found"));
+    assert!(ext_stderr.contains("https://sub.example.com:8443/sub/"));
+    assert_eq!(
+        sandbox.json(&["config", "show"])["server"]["cert_mode"],
+        "auto"
+    );
+
+    // 2. 节点启停开关（4 -> 1 -> 5 停用 tuic_bbr）及修改 REALITY decoy_sni（4 -> 5）
+    let node_ops = run_menu("4\n1\n5\n1\n5\nwww.apple.com\n1\n0\n0\n");
+    assert!(
+        node_ops.status.success(),
+        "{}",
+        String::from_utf8_lossy(&node_ops.stderr)
+    );
+    let updated = sandbox.json(&["config", "show"]);
+    assert_eq!(updated["nodes"]["tuic_bbr"]["enabled"], false);
+    assert_eq!(
+        updated["nodes"]["vless_reality_pqc"]["decoy_sni"],
+        "www.apple.com"
+    );
 }
 
 #[test]

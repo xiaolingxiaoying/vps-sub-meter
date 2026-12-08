@@ -72,7 +72,7 @@ pub enum ConfigCmd {
         defaults: bool,
     },
     /// 生成并校验配置预览（JSON）
-    Prepare(PrepareArgs),
+    Prepare(Box<PrepareArgs>),
     /// 从标准输入读取候选配置 JSON，并保存为 TOML
     Write {
         #[arg(long)]
@@ -141,6 +141,9 @@ pub struct PrepareArgs {
     /// 外部私钥路径（privkey PEM）
     #[arg(long)]
     external_key: Option<String>,
+    /// REALITY 伪装域名（decoy_sni）
+    #[arg(long)]
+    decoy_sni: Option<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -251,6 +254,7 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
             print_json(&config.node_views())
         }
         ConfigCmd::Prepare(args) => {
+            let args = *args;
             let (mut config, base_revision, fresh) = match Config::load_with_revision(root) {
                 Ok((config, revision)) => (config, revision, false),
                 Err(ConfigError::Missing(_)) => (
@@ -280,6 +284,9 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
             if let Some(key_path) = args.external_key {
                 let trimmed = key_path.trim().to_owned();
                 config.server.external_key_path = (!trimmed.is_empty()).then_some(trimmed);
+            }
+            if let Some(decoy_sni) = args.decoy_sni {
+                config.nodes.vless_reality_pqc.decoy_sni = decoy_sni.trim().to_owned();
             }
             if let Some(preset) = args.preset {
                 match preset {
