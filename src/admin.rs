@@ -201,8 +201,11 @@ pub enum TokenCmd {
     Rotate,
     /// 吊销指定名称的订阅凭据
     Revoke { name: String },
-    /// 启用每订阅独立节点凭据，替换已经发布的共享节点身份
+    /// 启用或关闭每订阅独立节点凭据
     Isolate {
+        /// 关闭独立节点凭据，切回共享节点凭据与官方内核
+        #[arg(long)]
+        off: bool,
         #[arg(long)]
         yes: bool,
     },
@@ -774,12 +777,25 @@ pub fn token(root: &Path, command: TokenCmd) -> Result<(), String> {
             "supported": revocation::supported(&config),
             "cores_installed": (!config.any_xray_enabled() || Core::Xray.binary(root).is_file())
                 && (!config.any_singbox_enabled() || Core::SingBox.binary(root).is_file()),
+            "official_cores_installed": (!config.any_xray_enabled()
+                || vps_sub_meter::host_state::resolve_core_binary(root, "xray").is_some())
+                && (!config.any_singbox_enabled()
+                    || vps_sub_meter::host_state::resolve_core_binary(root, "sing-box").is_some()),
             "applied": applied.is_some(),
             "pending_revocations": revocations.has_pending(),
         }));
     }
 
-    if let TokenCmd::Isolate { yes } = command {
+    if let TokenCmd::Isolate { off, yes } = command {
+        if off {
+            if !yes {
+                return Err("切回共享节点凭据并轮换节点身份前，请确认维护窗口后使用 --yes".into());
+            }
+            apply::edit_subscriptions(root, apply::SubscriptionEdit::Disable)
+                .map_err(|e| e.to_string())?;
+            println!("已关闭独立节点凭据并切回官方内核，请刷新已导入的订阅");
+            return Ok(());
+        }
         if !yes {
             return Err("首次切换会替换旧节点身份，请确认维护窗口后使用 --yes".into());
         }

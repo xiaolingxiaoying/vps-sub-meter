@@ -14,7 +14,7 @@ arch=$(dpkg --print-architecture)
 case $arch in amd64|arm64) ;; *) echo '仅支持 amd64 和 arm64。' >&2; exit 2 ;; esac
 version=$(vsm --version)
 version=${version#vps-sub-meter }
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '无法确认已安装版本。' >&2; exit 2; }
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || { echo '无法确认已安装版本。' >&2; exit 2; }
 
 base="https://github.com/xiaolingxiaoying/vps-sub-meter/releases/download/v$version"
 work=$(mktemp -d)

@@ -1554,9 +1554,9 @@ pick_token_name() {
   for ((i = 0; i < total; i++)); do
     local label="${names[i]}  ${masks[i]}"
     if [[ -n ${defs[i]} ]]; then
-      local color=32
-      [[ ${defs[i]} == '待断连' ]] && color=33
-      label+="  ($(paint "$color" "${defs[i]}"))"
+      local tag_color=32
+      [[ ${defs[i]} == '待断连' ]] && tag_color=33
+      label+="  ($(paint "$tag_color" "${defs[i]}"))"
     fi
     menu_item "$((i + 1))" "$label"
   done
@@ -1624,9 +1624,10 @@ menu_subscriptions() {
 
 menu_tokens() {
   require_initialized || return 1
-  local list rc state isolated supported installed pending picked_token_name=''
+  local list rc state isolated supported installed pending official_installed picked_token_name='' max_choice=5
   while true; do
     rc=0
+    max_choice=5
     menu_heading '主菜单 › 订阅凭据管理 (Token)'
     if ! list=$(vsm token list --json); then
       pause_if_interactive '按回车返回主菜单'
@@ -1636,11 +1637,11 @@ menu_tokens() {
       pause_if_interactive '按回车返回主菜单'
       return 1
     fi
-    read -r isolated supported installed pending < <(jq -r '[.isolated, .supported, .cores_installed, (.pending_revocations // false)] | @tsv' <<<"$state")
+    read -r isolated supported installed pending official_installed < <(jq -r '[.isolated, .supported, .cores_installed, (.pending_revocations // false), (.official_cores_installed // true)] | @tsv' <<<"$state")
     if [[ $isolated == true ]]; then
       printf '%s\n' '  独立节点凭据已启用。吊销会断开该订阅的节点连接。'
     else
-      printf '%s\n' "  当前共用节点凭据。吊销仅停止订阅下载。（签名断连内核: $([[ $installed == true ]] && printf '已安装' || printf '未安装')）"
+      printf '%s\n' "  当前共用节点凭据。吊销仅停止订阅下载。（支持断连的代理内核 Xray + sing-box: $([[ $installed == true ]] && printf '已安装' || printf '未安装')）"
     fi
     if [[ $pending == true ]]; then
       printf '  %s\n' "$(paint 33 '注意：存在待完成断连的订阅，请通过「3. 吊销指定凭据」重试以完成断连。')"
@@ -1655,10 +1656,18 @@ menu_tokens() {
     menu_item 1 '新增订阅凭据'
     menu_item 2 '仅轮换默认订阅链接'
     menu_item 3 '吊销指定凭据（列表点选）'
-    menu_item 4 '启用独立节点凭据'
-    menu_item 5 '安装 / 更新支持断连的签名内核'
+    if [[ $isolated == true ]]; then
+      menu_item 4 '关闭独立节点凭据并切回官方内核'
+    else
+      menu_item 4 '启用独立节点凭据'
+    fi
+    menu_item 5 '安装 / 更新支持断连的代理内核（Xray + sing-box）'
+    if [[ $isolated != true && $root == / && -d /usr/local/lib/vps-sub-meter/revocable ]]; then
+      menu_item 6 '清理已安装的支持断连代理内核（切回常规升级）'
+      max_choice=6
+    fi
     menu_item 0 '返回主菜单'
-    choose 5 '选择凭据操作' 0 || return 0
+    choose "$max_choice" '选择凭据操作' 0 || return 0
     case $answer in
       1)
         if [[ $isolated == true ]]; then
@@ -1685,13 +1694,41 @@ menu_tokens() {
         ;;
       4)
         if [[ $isolated == true ]]; then
-          printf '%s\n' '独立节点凭据已启用。'
+          if [[ $pending == true ]]; then
+            printf '%s\n' '存在待完成断连的订阅，请先通过「3. 吊销指定凭据」完成断连后再关闭。'
+          elif confirm '关闭会轮换全部共享节点凭据、切回官方内核并短暂重启代理，所有有效订阅需重新刷新，确认继续' 2; then
+            if [[ $root == / && $official_installed != true && -f $script_dir/cores.sh ]]; then
+              local needed_cores
+              needed_cores=$(vsm plan --json 2>/dev/null | jq -r '[.required_cores[] | select(.enabled and (.name == "xray" or .name == "sing-box")) | .name] | join(",")' 2>/dev/null || printf 'xray,sing-box')
+              [[ -n $needed_cores ]] || needed_cores='none'
+              if [[ $needed_cores != none ]]; then
+                bash "$script_dir/cores.sh" ensure --cores "$needed_cores" || rc=$?
+              fi
+            fi
+            if ((rc == 0)); then
+              if vsm token isolate --off --yes; then
+                collect_core_and_versions
+                if [[ $root == / && -d /usr/local/lib/vps-sub-meter/revocable ]] \
+                  && confirm '是否同时清理不再使用的支持断连代理内核目录（清理后常规升级不再下载该内核包）' 1; then
+                  rm -rf -- /usr/local/lib/vps-sub-meter/revocable
+                fi
+              else
+                rc=$?
+              fi
+            fi
+          else
+            continue
+          fi
         elif [[ $supported != true ]]; then
           printf '%s\n' '当前 Argo 入站不在支持范围。独立模式支持 Xray VLESS WS。'
         elif [[ $installed != true ]]; then
-          printf '%s\n' '请先安装支持断连的签名内核。'
+          printf '%s\n' '请先安装支持断连的代理内核（Xray + sing-box）。'
         elif confirm '切换会替换旧共享凭据，并短暂重启代理。请准备刷新已有订阅，确认继续' 2; then
-          vsm token isolate --yes || rc=$?
+          if vsm token isolate --yes; then
+            collect_core_and_versions
+          else
+            rc=$?
+          fi
         else
           continue
         fi
@@ -1699,11 +1736,15 @@ menu_tokens() {
         ;;
       5)
         if [[ $root != / || ! -x $script_dir/revocable-cores.sh ]]; then
-          printf '%s\n' '请使用签名发布包安装内核。'
-        elif confirm '确认下载并校验当前版本的可吊销内核' 1; then
+          printf '%s\n' '请使用签名发布包安装代理内核。'
+        elif confirm '确认下载并校验支持断连的代理内核（Xray + sing-box）' 1; then
           if bash "$script_dir/revocable-cores.sh"; then
-            if [[ $isolated == true ]] && confirm '检测到已启用独立节点凭据，是否立即执行 vsm apply 切换到新版签名内核' 1; then
-              vsm apply || rc=$?
+            if [[ $isolated == true ]] && confirm '检测到已启用独立节点凭据，是否立即执行 vsm apply 切换到新版代理内核' 1; then
+              if vsm apply; then
+                collect_core_and_versions
+              else
+                rc=$?
+              fi
             fi
           else
             rc=$?
@@ -1712,6 +1753,17 @@ menu_tokens() {
           continue
         fi
         pause_if_interactive
+        ;;
+      6)
+        if [[ $isolated != true && $root == / && -d /usr/local/lib/vps-sub-meter/revocable ]] \
+          && [[ $(vsm token status 2>/dev/null | jq -r '.isolated // false' 2>/dev/null || printf 'false') != true ]]; then
+          if confirm '确认清理 /usr/local/lib/vps-sub-meter/revocable（启用独立凭据前可随时重新安装）' 2; then
+            rm -rf -- /usr/local/lib/vps-sub-meter/revocable
+          else
+            continue
+          fi
+          pause_if_interactive
+        fi
         ;;
     esac
   done
@@ -3062,7 +3114,7 @@ update_cores_submenu() {
     printf '  Xray 当前    : %s%s\n' "$XRAY_VERSION_LABEL" "${LATEST_XRAY_VER:+  |  GitHub 最新: $LATEST_XRAY_VER}"
     printf '  sing-box 当前: %s%s\n\n' "$SB_VERSION_LABEL" "${LATEST_SB_VER:+  |  GitHub 最新: $LATEST_SB_VER}"
     if [[ $isolated == true ]]; then
-      printf '  %s\n\n' "$(paint 33 '当前已启用独立节点凭据模式：运行内核来自签名可吊销内核包，不支持直接切换为上游普通内核。')"
+      printf '  %s\n\n' "$(paint 33 '当前已启用独立节点凭据模式：运行内核来自签名可吊销内核包。如需切回官方内核，请先在「2. 订阅凭据管理 (Token)」关闭独立节点凭据。')"
       menu_item 1 '更新当前版本的签名可吊销内核 (revocable-cores.sh) 并应用'
       menu_item 0 '返回上一级'
       choose 1 '选择操作' 0 || return 0

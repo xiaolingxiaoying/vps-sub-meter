@@ -973,6 +973,7 @@ fi
                 f"""
                 set +e
                 source '{to_bash_path(ly_lib)}'
+                color=true
                 vsm() {{
                   if [[ $1 == token && $2 == list ]]; then
                     printf '%s\n' '[{{"name":"sub-pending","masked":"tok***111","default":false,"status":"pending"}},{{"name":"sub-default","masked":"tok***222","default":true,"status":"active"}}]'
@@ -985,9 +986,123 @@ fi
                 """,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("ITEM:1:sub-pending  tok***111  (待断连)", result.stdout)
-            self.assertIn("ITEM:2:sub-default  tok***222  (默认)", result.stdout)
+            self.assertEqual(result.stderr, "")
+            self.assertIn("ITEM:1:sub-pending  tok***111  (\033[33m待断连\033[0m)", result.stdout)
+            self.assertIn("ITEM:2:sub-default  tok***222  (\033[32m默认\033[0m)", result.stdout)
             self.assertIn("PICKED=sub-pending", result.stdout)
+
+    def test_ly_menu_tokens_disable_isolation_guards_pending_and_calls_off(self):
+        if run_bash("command -v jq >/dev/null").returncode != 0:
+            self.skipTest("jq is required for menu_tokens test")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ly_lib = root / "ly_lib.sh"
+            ly = (REPO_ROOT / "scripts/ly.sh").read_text(encoding="utf-8")
+            ly_lib.write_text(ly.removesuffix("\nmain\n"), encoding="utf-8", newline="\n")
+            shutil.copyfile(REPO_ROOT / "scripts/core-paths.sh", root / "core-paths.sh")
+            result = run_bash(
+                f"""
+                set +e
+                source '{to_bash_path(ly_lib)}'
+                root='{to_bash_path(root)}'
+                prefix='{to_bash_path(root)}'
+                interactive=false
+                color=false
+                require_initialized() {{ return 0; }}
+                pause_if_interactive() {{ return 0; }}
+                collect_core_and_versions() {{ printf 'COLLECTED\n'; }}
+                menu_heading() {{ :; }}
+                menu_item() {{ printf 'ITEM:%s:%s\n' "$1" "$2"; }}
+                confirm() {{ return 0; }}
+
+                log_file='{to_bash_path(root / "vsm.log")}'
+                run_case() {{
+                  pending_flag=$1
+                  : >"$log_file"
+                  step=0
+                  choose() {{
+                    step=$((step + 1))
+                    if ((step == 1)); then answer=4; return 0; fi
+                    return 1
+                  }}
+                  vsm() {{
+                    printf '%s\n' "$*" >>"$log_file"
+                    if [[ $1 == token && $2 == list ]]; then
+                      printf '%s\n' '[{{"name":"default","masked":"tok***111","default":true,"status":"active"}}]'
+                    elif [[ $1 == token && $2 == status ]]; then
+                      printf '{{"isolated":true,"supported":true,"cores_installed":true,"official_cores_installed":true,"pending_revocations":%s}}\n' "$pending_flag"
+                    fi
+                  }}
+                  menu_tokens
+                }}
+
+                out_pending=$(run_case true)
+                grep -Fq 'ITEM:4:关闭独立节点凭据并切回官方内核' <<<"$out_pending" || exit 11
+                grep -Fq '存在待完成断连的订阅' <<<"$out_pending" || exit 12
+                if grep -Fq 'token isolate --off --yes' "$log_file"; then exit 13; fi
+
+                out_ok=$(run_case false)
+                grep -Fq 'ITEM:4:关闭独立节点凭据并切回官方内核' <<<"$out_ok" || exit 21
+                grep -Fq 'token isolate --off --yes' "$log_file" || exit 22
+                grep -Fq 'COLLECTED' <<<"$out_ok" || exit 23
+                """,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_revocable_cores_accepts_prerelease_version_and_rejects_invalid(self):
+        if run_bash("command -v jq >/dev/null").returncode != 0:
+            self.skipTest("jq is required for revocable-cores test")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            pack = to_bash_path(REPO_ROOT / "scripts/prepare-installer.py")
+            tmpl = to_bash_path(REPO_ROOT / "scripts/revocable-cores.sh")
+            result = run_bash(
+                f"""
+                set +e
+                cd '{to_bash_path(work)}'
+                openssl genpkey -algorithm ED25519 -out fixture.pem
+                public_key=$(openssl pkey -in fixture.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \\n')
+                VSM_RELEASE_PUBLIC_KEY_HEX="$public_key" python3 '{pack}' --template '{tmpl}' revocable-cores.sh
+
+                sed 's/(( EUID != 0 ))/false/' revocable-cores.sh > revocable-test.sh
+                check_ver() {{
+                  local ver=$1 mock_bin='{to_bash_path(work / "bin")}'
+                  mkdir -p "$mock_bin"
+                  cat >"$mock_bin/dpkg" <<'SH'
+#!/usr/bin/env bash
+printf 'amd64\n'
+SH
+                  cat >"$mock_bin/vsm" <<SH
+#!/usr/bin/env bash
+printf 'vps-sub-meter %s\n' '$ver'
+SH
+                  cat >"$mock_bin/curl" <<'SH'
+#!/usr/bin/env bash
+printf 'URL:%s\n' "${{@: -1}}" >&2
+exit 42
+SH
+                  chmod +x "$mock_bin/dpkg" "$mock_bin/vsm" "$mock_bin/curl"
+                  PATH="$mock_bin:$PATH" bash ./revocable-test.sh 2>&1
+                  return "${{PIPESTATUS[0]}}"
+                }}
+
+                out_pre=$(check_ver '2.7.1-rc.1')
+                rc_pre=$?
+                [[ $rc_pre -eq 42 ]] || {{ echo "pre exit=$rc_pre out=$out_pre" >&2; exit 21; }}
+                grep -Fq 'releases/download/v2.7.1-rc.1/manifest-amd64.json' <<<"$out_pre" || exit 22
+
+                out_bad=$(check_ver '2.7')
+                rc_bad=$?
+                [[ $rc_bad -eq 2 ]] || exit 23
+                grep -Fq '无法确认已安装版本' <<<"$out_bad" || exit 24
+
+                out_plus=$(check_ver '2.7.1+bad')
+                rc_plus=$?
+                [[ $rc_plus -eq 2 ]] || exit 25
+                grep -Fq '无法确认已安装版本' <<<"$out_plus" || exit 26
+                """,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

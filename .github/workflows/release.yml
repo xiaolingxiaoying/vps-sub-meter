@@ -167,12 +167,26 @@ jobs:
             return 1
           }
 
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE=true
+          else
+            PRERELEASE=false
+          fi
+
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            retry gh release create "$TAG" --verify-tag --draft --title "vps-sub-meter $TAG" --generate-notes
+            if [ "$PRERELEASE" = true ]; then
+              retry gh release create "$TAG" --verify-tag --draft --prerelease --title "vps-sub-meter $TAG" --generate-notes
+            else
+              retry gh release create "$TAG" --verify-tag --draft --title "vps-sub-meter $TAG" --generate-notes
+            fi
           fi
           for f in dist/*; do
             retry gh release upload "$TAG" "$f" --clobber
           done
           if [ "$PUBLISH" = true ]; then
-            retry gh release edit "$TAG" --draft=false --latest
+            if [ "$PRERELEASE" = true ]; then
+              retry gh release edit "$TAG" --draft=false --prerelease
+            else
+              retry gh release edit "$TAG" --draft=false --prerelease=false --latest
+            fi
           fi

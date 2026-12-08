@@ -265,6 +265,7 @@ pub fn apply_all(root: &Path) -> Result<ApplyReport, ApplyError> {
 
 pub enum SubscriptionEdit {
     Enable,
+    Disable,
     Add(String),
     RotateLink,
 }
@@ -316,7 +317,7 @@ fn edit_scoped_tokens(
             default.token = random_urlsafe(32)?;
             default.created_at = chrono::Utc::now().timestamp();
         }
-        Some(SubscriptionEdit::Enable) | None => {}
+        Some(SubscriptionEdit::Enable | SubscriptionEdit::Disable) | None => {}
     }
     for token in &mut secrets.tokens {
         match &mut token.node_credentials {
@@ -786,9 +787,31 @@ fn apply_with_keys(
         previous.clone()
     };
     let enable_isolation = matches!(&subscription_edit, Some(SubscriptionEdit::Enable));
+    let disable_isolation = matches!(&subscription_edit, Some(SubscriptionEdit::Disable));
     if enable_isolation && !secrets.isolated_subscriptions {
         Revocations::initialize(root)?;
         secrets.isolated_subscriptions = true;
+    } else if disable_isolation {
+        if !secrets.isolated_subscriptions {
+            return Err(ApplyError::System("当前未启用独立节点凭据".into()));
+        }
+        let state = Revocations::load(root)?;
+        if state.has_pending() {
+            return Err(ApplyError::System(
+                "有待完成的订阅吊销，请先完成断连后再关闭独立节点凭据".into(),
+            ));
+        }
+        secrets.tokens.retain(|token| {
+            token
+                .node_credentials
+                .as_ref()
+                .is_none_or(|credentials| state.status(&credentials.id).is_none())
+        });
+        for token in &mut secrets.tokens {
+            token.node_credentials = None;
+        }
+        secrets.rotate_shared_node_credentials(&config)?;
+        secrets.isolated_subscriptions = false;
     }
     let isolated = secrets.isolated_subscriptions;
     let revocations = if isolated {
@@ -830,7 +853,7 @@ fn apply_with_keys(
     secrets.ensure_populated(&config, xray_bin.as_deref())?;
     if isolated {
         edit_scoped_tokens(&mut secrets, &config, &revocations, subscription_edit)?;
-    } else if subscription_edit.is_some() {
+    } else if subscription_edit.is_some() && !disable_isolation {
         return Err(ApplyError::System("请先启用独立节点凭据".into()));
     }
 
@@ -2967,5 +2990,173 @@ mod tests {
         let scoped_after = auth_after.scoped_tokens.unwrap();
         assert_eq!(scoped_after.len(), 1);
         assert_eq!(scoped_after[0].subscription_id, new_phone_creds.id);
+    }
+
+    #[test]
+    fn disabling_isolation_restores_official_shared_mode_and_rotates_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = Config {
+            domain: "sub.example.com".into(),
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        cfg.argo.enabled = true;
+        cfg.argo.tunnel_domain = "tunnel.example.com".into();
+        cfg.argo.sub_domain = "argo.example.com".into();
+        cfg.save(root).unwrap();
+        let initial_secrets = crate::test_secrets::fixture(&cfg);
+        initial_secrets.save(root).unwrap();
+
+        let shared_reality_uuid = initial_secrets.vless_reality_pqc.uuid.clone();
+        let shared_xhttp_uuid = initial_secrets.vless_xhttp_pqc.uuid.clone();
+        let shared_anytls_pw = initial_secrets.anytls_tcp.password.clone();
+        let shared_hy2_pw = initial_secrets.hysteria2_hop.password.clone();
+        let shared_tuic_uuid = initial_secrets.tuic_bbr.uuid.clone();
+        let shared_tuic_pw = initial_secrets.tuic_bbr.password.clone();
+        let shared_argo_uuid = initial_secrets.argo_ws["argo-vless"].uuid.clone();
+
+        // Disabling before isolation is enabled must fail.
+        assert!(edit_subscriptions(root, SubscriptionEdit::Disable).is_err());
+
+        apply_all(root).unwrap();
+        edit_subscriptions(root, SubscriptionEdit::Enable).unwrap();
+        edit_subscriptions(root, SubscriptionEdit::Add("phone".into())).unwrap();
+
+        let isolated_secrets = Secrets::load_or_default(root).unwrap();
+        let default_creds = isolated_secrets.tokens[0]
+            .node_credentials
+            .as_ref()
+            .unwrap()
+            .clone();
+        let phone_creds = isolated_secrets.tokens[1]
+            .node_credentials
+            .as_ref()
+            .unwrap()
+            .clone();
+
+        // Pending revocation must block disabling isolation.
+        let rev_path = root.join(VAR_DIR).join("subscription-revocations.json");
+        fs::write(
+            &rev_path,
+            format!(r#"{{"credentials":{{"{}":"pending"}}}}"#, default_creds.id),
+        )
+        .unwrap();
+        assert!(edit_subscriptions(root, SubscriptionEdit::Disable).is_err());
+
+        // Once revocation completes, disabling purges revoked tokens and rotates all shared keys.
+        fs::write(
+            &rev_path,
+            format!(r#"{{"credentials":{{"{}":"complete"}}}}"#, default_creds.id),
+        )
+        .unwrap();
+        edit_subscriptions(root, SubscriptionEdit::Disable).unwrap();
+
+        let after = Secrets::load_or_default(root).unwrap();
+        assert!(!after.isolated_subscriptions);
+        assert_eq!(after.tokens.len(), 1);
+        assert_eq!(after.tokens[0].name, "phone");
+        assert!(after.tokens[0].node_credentials.is_none());
+
+        assert_ne!(after.vless_reality_pqc.uuid, shared_reality_uuid);
+        assert_ne!(after.vless_reality_pqc.uuid, default_creds.reality_uuid);
+        assert_ne!(after.vless_reality_pqc.uuid, phone_creds.reality_uuid);
+
+        assert_ne!(after.vless_xhttp_pqc.uuid, shared_xhttp_uuid);
+        assert_ne!(after.vless_xhttp_pqc.uuid, default_creds.xhttp_uuid);
+        assert_ne!(after.vless_xhttp_pqc.uuid, phone_creds.xhttp_uuid);
+
+        assert_ne!(after.anytls_tcp.password, shared_anytls_pw);
+        assert_ne!(after.anytls_tcp.password, default_creds.anytls_password);
+        assert_ne!(after.anytls_tcp.password, phone_creds.anytls_password);
+
+        assert_ne!(after.hysteria2_hop.password, shared_hy2_pw);
+        assert_ne!(
+            after.hysteria2_hop.password,
+            default_creds.hysteria2_password
+        );
+        assert_ne!(after.hysteria2_hop.password, phone_creds.hysteria2_password);
+
+        assert_ne!(after.tuic_bbr.uuid, shared_tuic_uuid);
+        assert_ne!(after.tuic_bbr.uuid, default_creds.tuic_uuid);
+        assert_ne!(after.tuic_bbr.uuid, phone_creds.tuic_uuid);
+
+        assert_ne!(after.tuic_bbr.password, shared_tuic_pw);
+        assert_ne!(after.tuic_bbr.password, default_creds.tuic_password);
+        assert_ne!(after.tuic_bbr.password, phone_creds.tuic_password);
+
+        assert_ne!(after.argo_ws["argo-vless"].uuid, shared_argo_uuid);
+        assert_ne!(
+            after.argo_ws["argo-vless"].uuid,
+            default_creds.argo_uuids["argo-vless"]
+        );
+        assert_ne!(
+            after.argo_ws["argo-vless"].uuid,
+            phone_creds.argo_uuids["argo-vless"]
+        );
+
+        let xray_unit =
+            fs::read_to_string(root.join("etc/systemd/system/vps-sub-meter-xray.service")).unwrap();
+        assert!(!xray_unit.contains("/revocable/"));
+        assert!(!xray_unit.contains("token prepare-core"));
+        assert!(xray_unit.contains("/etc/vps-sub-meter/xray/config.json"));
+
+        let sb_unit =
+            fs::read_to_string(root.join("etc/systemd/system/vps-sub-meter-singbox.service"))
+                .unwrap();
+        assert!(!sb_unit.contains("/revocable/"));
+        assert!(!sb_unit.contains("VSM_CREDENTIAL_SOCKET"));
+        assert!(!sb_unit.contains("token prepare-core"));
+        assert!(sb_unit.contains("/etc/vps-sub-meter/sing-box/config.json"));
+
+        let xray_cfg = fs::read_to_string(root.join(XRAY_CONFIG_REL)).unwrap();
+        assert!(!xray_cfg.contains("vsm-credential-api"));
+        assert!(!xray_cfg.contains(&default_creds.id));
+        assert!(!xray_cfg.contains(&phone_creds.id));
+        assert!(xray_cfg.contains(&after.vless_reality_pqc.uuid));
+        assert!(xray_cfg.contains(&after.argo_ws["argo-vless"].uuid));
+
+        let auth = store::read_serve_auth(root).unwrap();
+        assert!(auth.scoped_tokens.is_none());
+        assert_eq!(
+            auth.token_sha256,
+            vec![store::hash_token(&after.tokens[0].token)]
+        );
+
+        let meta = store::current_generation(root).unwrap().unwrap();
+        assert!(!meta.isolated_subscriptions);
+        let gen_dir = root.join(VAR_DIR).join("generations").join(&meta.id);
+        assert!(gen_dir.join("clash.yaml").is_file());
+        assert!(gen_dir.join("argo/clash.yaml").is_file());
+        assert!(!gen_dir.join("subscriptions").exists());
+
+        // Shared update_tokens works again and repeated disable returns error.
+        update_tokens(root, |_| Ok(())).unwrap();
+        assert!(edit_subscriptions(root, SubscriptionEdit::Disable).is_err());
+
+        // Re-enabling isolation, revoking the only token, then disabling must mint a fresh default token.
+        edit_subscriptions(root, SubscriptionEdit::Enable).unwrap();
+        let reisolated = Secrets::load_or_default(root).unwrap();
+        let phone_id2 = reisolated.tokens[0]
+            .node_credentials
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+        assert_ne!(phone_id2, phone_creds.id);
+        fs::write(
+            &rev_path,
+            format!(
+                r#"{{"credentials":{{"{}":"complete","{}":"complete"}}}}"#,
+                default_creds.id, phone_id2
+            ),
+        )
+        .unwrap();
+        edit_subscriptions(root, SubscriptionEdit::Disable).unwrap();
+        let regenerated = Secrets::load_or_default(root).unwrap();
+        assert!(!regenerated.isolated_subscriptions);
+        assert_eq!(regenerated.tokens.len(), 1);
+        assert_eq!(regenerated.tokens[0].name, "default");
+        assert!(regenerated.tokens[0].node_credentials.is_none());
     }
 }

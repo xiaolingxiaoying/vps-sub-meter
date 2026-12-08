@@ -261,6 +261,28 @@ impl Secrets {
         }
         Ok(())
     }
+
+    pub fn rotate_shared_node_credentials(&mut self, config: &Config) -> Result<(), SecretsError> {
+        self.vless_reality_pqc.uuid = random_uuid()?;
+        self.vless_xhttp_pqc.uuid = random_uuid()?;
+        self.anytls_tcp.password = random_urlsafe(32)?;
+        self.hysteria2_hop.password = random_urlsafe(32)?;
+        self.tuic_bbr.uuid = random_uuid()?;
+        self.tuic_bbr.password = random_urlsafe(32)?;
+        for entry in self.argo_ws.values_mut() {
+            entry.uuid = random_uuid()?;
+        }
+        for ws in &config.argo.ws_inbounds {
+            let entry = self.argo_ws.entry(ws.id.clone()).or_default();
+            if entry.uuid.is_empty() {
+                entry.uuid = random_uuid()?;
+            }
+            if entry.path.is_empty() {
+                entry.path = format!("/{}", random_urlsafe(16)?);
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn random_urlsafe(byte_len: usize) -> Result<String, SecretsError> {
