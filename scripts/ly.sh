@@ -29,13 +29,13 @@ fi
 alt_screen_active=false
 winch_resized=0
 version_bg_pid=''
+version_check_incomplete=0
 RAW_TERM_COLS=80
 RAW_TERM_LINES=24
 TERM_COLS=80
 TERM_LINES=24
 LAST_RAW_COLS=0
 LAST_RAW_LINES=0
-VERSION_CACHE_TTL=1800
 VIS_W=0
 
 # ── 缓存的面板展示数据（窗口缩放重绘时复用，避免闪烁与重复查询） ──
@@ -73,7 +73,6 @@ HAS_VSM_UPDATE=0
 HAS_XRAY_UPDATE=0
 HAS_SB_UPDATE=0
 HAS_CF_UPDATE=0
-CACHE_MTIME_SEEN=''
 
 DASH_INITIALIZED=0
 DASH_STATUS_JSON=''
@@ -467,25 +466,17 @@ version_cache_path() {
   fi
 }
 
-cache_file_mtime() {
-  local file=$1
-  [[ -r $file ]] || return 1
-  stat -c %Y "$file" 2>/dev/null || stat -f %m "$file" 2>/dev/null || return 1
-}
-
 read_version_cache() {
   local file k v
   file=$(version_cache_path)
   [[ -r $file ]] || return 1
-  CACHE_MTIME_SEEN=$(cache_file_mtime "$file" 2>/dev/null || printf '')
-  local ts=0 vsm_v='' xray_v='' sb_v='' cf_v='' has_cf_key=0 ip4=''
+  local vsm_v='' xray_v='' sb_v='' cf_v='' ip4=''
   while IFS='=' read -r k v; do
     case $k in
-      ts) [[ $v =~ ^[0-9]+$ ]] && ts=$v ;;
       vsm) [[ $v =~ ^[0-9A-Za-z._-]*$ ]] && vsm_v=$v ;;
       xray) [[ $v =~ ^[0-9A-Za-z._-]*$ ]] && xray_v=$v ;;
       singbox) [[ $v =~ ^[0-9A-Za-z._-]*$ ]] && sb_v=$v ;;
-      cloudflared) has_cf_key=1; [[ $v =~ ^[0-9A-Za-z._-]*$ ]] && cf_v=$v ;;
+      cloudflared) [[ $v =~ ^[0-9A-Za-z._-]*$ ]] && cf_v=$v ;;
       ipv4) [[ $v =~ ^[0-9.]*$ ]] && ip4=$v ;;
     esac
   done <"$file"
@@ -493,22 +484,12 @@ read_version_cache() {
   LATEST_XRAY_VER=$xray_v
   LATEST_SB_VER=$sb_v
   LATEST_CF_VER=$cf_v
-  [[ -n $ip4 ]] && VPS_PUB_IPV4_CACHE=$ip4
-  local now
-  now=$(date +%s 2>/dev/null || printf '0')
-  ((has_cf_key && ts > 0 && now - ts < VERSION_CACHE_TTL))
-}
-
-invalidate_version_cache() {
-  local file
-  file=$(version_cache_path)
-  rm -f "$file" 2>/dev/null || true
-  CACHE_MTIME_SEEN=''
+  if [[ -n $ip4 ]]; then VPS_PUB_IPV4_CACHE=$ip4; fi
 }
 
 fetch_github_latest_tag() {
   local repo=$1 eff tag=''
-  eff=$(curl -fsSLI --disable --noproxy '*' --connect-timeout 2 --max-time 3 \
+  eff=$(curl --disable -fsSLI --noproxy '*' --connect-timeout 2 --max-time 3 \
     -o /dev/null -w '%{url_effective}' "https://github.com/${repo}/releases/latest" 2>/dev/null || true)
   if [[ $eff == */releases/tag/* ]]; then
     tag=${eff##*/releases/tag/}
@@ -516,7 +497,7 @@ fetch_github_latest_tag() {
     tag=${tag%%#*}
   fi
   if [[ -z $tag ]]; then
-    tag=$(curl -fsSL --disable --noproxy '*' --connect-timeout 2 --max-time 3 \
+    tag=$(curl --disable -fsSL --noproxy '*' --connect-timeout 2 --max-time 3 \
       -H 'Accept: application/vnd.github+json' \
       "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null \
       | jq -r '.tag_name // empty' 2>/dev/null || true)
@@ -529,43 +510,64 @@ refresh_version_cache_worker() {
   local file dir tmp vsm_v='' xray_v='' sb_v='' cf_v='' ip4='' now work
   file=$(version_cache_path)
   dir=$(dirname "$file")
-  mkdir -p "$dir" 2>/dev/null || return 0
-  work=$(mktemp -d 2>/dev/null || return 0)
+  mkdir -p "$dir" 2>/dev/null || return 1
+  work=$(mktemp -d 2>/dev/null) || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  trap 'exit 1' INT TERM
+  read_version_cache || true
   (fetch_github_latest_tag 'xiaolingxiaoying/vps-sub-meter' >"$work/vsm" 2>/dev/null || true) &
   (fetch_github_latest_tag 'XTLS/Xray-core' >"$work/xray" 2>/dev/null || true) &
   (fetch_github_latest_tag 'SagerNet/sing-box' >"$work/sb" 2>/dev/null || true) &
   (fetch_github_latest_tag 'cloudflare/cloudflared' >"$work/cf" 2>/dev/null || true) &
-  (
-    local ip=''
-    ip=$(curl -4 --disable --noproxy '*' --fail --silent --connect-timeout 2 --max-time 3 \
-      https://api.ipify.org 2>/dev/null || true)
-    [[ $ip =~ ^([0-9]+\.){3}[0-9]+$ ]] && printf '%s' "$ip" >"$work/ip4"
-  ) &
+  if [[ -z $VPS_PUB_IPV4_CACHE ]]; then
+    (
+      local ip=''
+      ip=$(curl --disable -4 --noproxy '*' --fail --silent --connect-timeout 2 --max-time 3 \
+        https://api.ipify.org 2>/dev/null || true)
+      [[ $ip =~ ^([0-9]+\.){3}[0-9]+$ ]] && printf '%s' "$ip" >"$work/ip4"
+    ) &
+  fi
   wait
   vsm_v=$(cat "$work/vsm" 2>/dev/null || true)
   xray_v=$(cat "$work/xray" 2>/dev/null || true)
   sb_v=$(cat "$work/sb" 2>/dev/null || true)
   cf_v=$(cat "$work/cf" 2>/dev/null || true)
   ip4=$(cat "$work/ip4" 2>/dev/null || true)
-  rm -rf "$work" 2>/dev/null || true
+  if [[ -z $vsm_v$xray_v$sb_v$cf_v$ip4 ]]; then return 1; fi
+  read_version_cache || true
   now=$(date +%s 2>/dev/null || printf '0')
   (
     umask 077
-    tmp=$(mktemp "${dir}/.vsm-ver.XXXXXX") || exit 0
+    tmp=$(mktemp "${dir}/.vsm-ver.XXXXXX") || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
     printf 'ts=%s\nvsm=%s\nxray=%s\nsingbox=%s\ncloudflared=%s\nipv4=%s\n' \
-      "$now" "$vsm_v" "$xray_v" "$sb_v" "$cf_v" "$ip4" >"$tmp"
-    mv -f "$tmp" "$file"
-  ) 2>/dev/null || true
+      "$now" "${vsm_v:-$LATEST_VSM_VER}" "${xray_v:-$LATEST_XRAY_VER}" \
+      "${sb_v:-$LATEST_SB_VER}" "${cf_v:-$LATEST_CF_VER}" "${ip4:-$VPS_PUB_IPV4_CACHE}" >"$tmp" &&
+      mv -fT -- "$tmp" "$file"
+  ) 2>/dev/null || return 1
+  [[ -n $vsm_v && -n $xray_v && -n $sb_v && -n $cf_v ]]
 }
 
 start_version_check_async() {
   [[ $root == / ]] || return 0
   "$interactive" || return 0
-  if [[ -n ${version_bg_pid:-} ]] && kill -0 "$version_bg_pid" 2>/dev/null; then
+  if [[ -n $version_bg_pid ]] && ! finish_version_check; then
     return 0
   fi
   refresh_version_cache_worker </dev/null >/dev/null 2>&1 &
   version_bg_pid=$!
+}
+
+finish_version_check() {
+  [[ -n $version_bg_pid ]] && ! kill -0 "$version_bg_pid" 2>/dev/null || return 1
+  version_check_incomplete=0
+  wait "$version_bg_pid" 2>/dev/null || version_check_incomplete=1
+  version_bg_pid=''
+  read_version_cache || true
+  evaluate_update_flags
+  if [[ $VPS_IPV4 == 无 && -n $VPS_PUB_IPV4_CACHE ]]; then
+    VPS_IPV4=$VPS_PUB_IPV4_CACHE
+  fi
 }
 
 evaluate_update_flags() {
@@ -764,7 +766,6 @@ resolve_cf_bin() {
 }
 
 collect_core_and_versions() {
-  local force_ver=${1:-0}
   local vsm_ver=''
   if [[ -n $DASH_STATUS_JSON ]]; then
     vsm_ver=$(jq -r '.version // empty' <<<"$DASH_STATUS_JSON" 2>/dev/null || true)
@@ -794,14 +795,7 @@ collect_core_and_versions() {
   refresh_systemd_states
 
   if [[ $root == / ]] && "$interactive"; then
-    local cache_file
-    cache_file=$(version_cache_path)
-    if ((force_ver)) || [[ ! -r $cache_file ]] || ! grep -q '^cloudflared=' "$cache_file" 2>/dev/null; then
-      refresh_version_cache_worker
-      read_version_cache >/dev/null 2>&1 || true
-    elif ! read_version_cache; then
-      start_version_check_async
-    fi
+    read_version_cache || true
   fi
   evaluate_update_flags
 }
@@ -926,7 +920,6 @@ detect_cert_summary() {
 }
 
 collect_dashboard_data() {
-  local force_ver=${1:-0}
   DASH_CONFIG_JSON=''
   DASH_STATUS_JSON=''
   DASH_CERT_SUMMARY='未初始化'
@@ -948,10 +941,7 @@ collect_dashboard_data() {
     DASH_INITIALIZED=0
   fi
 
-  if ((force_ver)); then
-    invalidate_version_cache
-  fi
-  collect_core_and_versions "$force_ver"
+  collect_core_and_versions
 
   if ((DASH_INITIALIZED)) && [[ -n $DASH_STATUS_JSON ]]; then
     local -a st_fields=()
@@ -1098,7 +1088,7 @@ format_ver_badge() {
   fi
   if ((has_upd)) && [[ -n $latest ]]; then
     upd_disp=" $(paint '1;33' "→ 新版 v${latest}")"
-  elif [[ -n $latest && $cur != '未安装' && $cur != '已部署' && $cur != '未知' ]]; then
+  elif [[ -z $version_bg_pid && -n $latest && $cur == "$latest" ]] && ((!version_check_incomplete)); then
     upd_disp=" $(paint 2 '(最新)')"
   fi
   printf '[%s] %s%s%s' "$svc" "$cur_disp" "$pending" "$upd_disp"
@@ -1156,6 +1146,11 @@ render_main_menu_body() {
       title_right=$(paint '1;33' "★ 发现新版 v${LATEST_VSM_VER}")
     else
       title_right=$(paint 2 "v${CUR_VSM_VER:-?}")
+    fi
+    if [[ -n $version_bg_pid ]]; then
+      title_right+="  $(paint 2 '检查更新中')"
+    elif ((version_check_incomplete)); then
+      title_right+="  $(paint 33 '更新检查未完成')"
     fi
 
     hr_line '━' '36'
@@ -1394,7 +1389,7 @@ render_main_menu() {
   fi
 }
 
-# 返回码: 0=已选中($answer 为 1-9 / a / i), 1=退出(0或EOF), 2=窗口尺寸变化需重绘, 3=手动刷新(r)
+# 返回码: 0=已选中, 1=退出(0或EOF), 2=重绘, 3=手动刷新(r)
 read_main_choice() {
   local rc settle prev_r prev_c
   while true; do
@@ -1418,6 +1413,7 @@ read_main_choice() {
       elif ((rc == 1)); then
         return 1
       else
+        if finish_version_check; then return 2; fi
         if query_raw_term_size && ((RAW_TERM_LINES != LAST_RAW_LINES || RAW_TERM_COLS != LAST_RAW_COLS)); then
           settle=0
           prev_r=$RAW_TERM_LINES
@@ -2315,6 +2311,7 @@ menu_argo() {
     reuse_token=0
     has_saved_token=0
     rc=0
+    finish_version_check || true
     menu_heading '主菜单 › Argo 隧道与优选 IP'
     snapshot=$(vsm config show --with-revision) || { pause_if_interactive '按回车返回主菜单'; return 1; }
     current=$(jq -c '.config' <<<"$snapshot") || return 1
@@ -2651,7 +2648,7 @@ menu_deploy_diag() {
     choose 6 '选择操作' 0 || return 0
     case $answer in
       1) apply_config || true; DASH_STATUS_JSON=$(vsm status --json 2>/dev/null || true); ST_PENDING=$(jq -r '.pending_changes // false' <<<"$DASH_STATUS_JSON" 2>/dev/null || printf 'false') ;;
-      2) initialize || true; collect_dashboard_data 0 ;;
+      2) initialize || true; collect_dashboard_data ;;
       3)
         require_initialized || continue
         menu_heading '主菜单 › 部署、配置与诊断 › 部署计划总览'
@@ -2940,6 +2937,7 @@ upgrade_vsm_submenu() {
   fi
   while true; do
     rc=0
+    finish_version_check || true
     menu_heading '主菜单 › 更新、模板与卸载 › 更新 vps-sub-meter'
     printf '  当前版本: %s%s\n\n' "${CUR_VSM_VER:-未知}" "${LATEST_VSM_VER:+  |  GitHub 最新: v$LATEST_VSM_VER}"
     if [[ $root != / ]]; then
@@ -2968,7 +2966,6 @@ upgrade_vsm_submenu() {
         ;;
     esac
     if ((rc == 0)); then
-      invalidate_version_cache
       if "$interactive"; then
         printf '\n' >&2
         ask '升级完成，按回车重新加载新版菜单' '' || true
@@ -2991,6 +2988,7 @@ update_cores_submenu() {
   while true; do
     rc=0
     use_latest=0
+    finish_version_check || true
     menu_heading '主菜单 › 更新、模板与卸载 › 更新代理内核'
     printf '  Xray 当前    : %s%s\n' "$XRAY_VERSION_LABEL" "${LATEST_XRAY_VER:+  |  GitHub 最新: $LATEST_XRAY_VER}"
     printf '  sing-box 当前: %s%s\n\n' "$SB_VERSION_LABEL" "${LATEST_SB_VER:+  |  GitHub 最新: $LATEST_SB_VER}"
@@ -3020,8 +3018,8 @@ update_cores_submenu() {
       fi
     fi
     if ((rc == 0)); then
-      invalidate_version_cache
       collect_core_and_versions
+      start_version_check_async
     fi
     pause_if_interactive
   done
@@ -3032,8 +3030,8 @@ update_cloudflared_menu() {
     printf '沙箱模式下不支持更新 cloudflared。\n' >&2
   elif confirm '确认从 GitHub 更新 cloudflared 并切换现有连接器' 2; then
     if bash "$script_dir/argo.sh" update; then
-      invalidate_version_cache
       collect_core_and_versions
+      start_version_check_async
     fi
   else
     return 0
@@ -3127,6 +3125,7 @@ uninstall_vsm() {
 
 menu_update_uninstall() {
   while true; do
+    finish_version_check || true
     menu_heading '主菜单 › 更新、模板与卸载'
     local vsm_label='更新 vps-sub-meter 程序'
     if ((HAS_VSM_UPDATE)) && [[ -n $LATEST_VSM_VER ]]; then
@@ -3176,23 +3175,24 @@ main() {
     trap 'cleanup; exit 130' INT TERM HUP
     trap 'winch_resized=1' WINCH
     enter_alt_screen
+    start_version_check_async
   fi
 
-  local need_collect=1 force_ver=0 choice_rc=0
+  local need_collect=1 choice_rc=0
   while true; do
     if "$interactive"; then
       if ((need_collect)); then
-        collect_dashboard_data "$force_ver"
+        collect_dashboard_data
         need_collect=0
-        force_ver=0
       fi
+      finish_version_check || true
       render_main_menu
       read_main_choice
       choice_rc=$?
       case $choice_rc in
         1) exit 0 ;;
         2) continue ;;
-        3) need_collect=1; force_ver=1; continue ;;
+        3) start_version_check_async; need_collect=1; continue ;;
       esac
       need_collect=1
     else

@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 
 
@@ -793,13 +794,11 @@ fi
                 )
                 [[ $label == '2026.11.2 → 待切换 未知' ]] || exit 12
 
-                # 2. read_version_cache (legacy cache missing cloudflared= vs fresh cache)
+                # 2. A legacy cache still provides versions it recorded.
                 now=$(date +%s)
                 printf 'ts=%s\\nvsm=2.3.3\\nxray=26.11.9\\nsingbox=1.14.2\\nipv4=1.2.3.4\\n' "$now" >'{cache_b}/.vsm-ly-version-cache'
-                if read_version_cache; then
-                  echo "legacy cache without cloudflared key should be treated as stale" >&2
-                  exit 13
-                fi
+                read_version_cache || exit 13
+                [[ $LATEST_VSM_VER == '2.3.3' && -z $LATEST_CF_VER ]] || exit 13
                 printf 'ts=%s\\nvsm=2.3.3\\nxray=26.11.9\\nsingbox=1.14.2\\ncloudflared=2026.12.0\\nipv4=1.2.3.4\\n' "$now" >'{cache_b}/.vsm-ly-version-cache'
                 read_version_cache || {{ echo "fresh cache with cloudflared key should succeed" >&2; exit 14; }}
                 [[ $LATEST_CF_VER == '2026.12.0' ]] || {{ echo "unexpected LATEST_CF_VER: $LATEST_CF_VER" >&2; exit 15; }}
@@ -879,6 +878,68 @@ fi
                 """,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
+    def test_ly_checks_for_updates_on_each_open_even_with_a_fresh_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ly_lib = root / "ly_lib.sh"
+            ly = (REPO_ROOT / "scripts/ly.sh").read_text(encoding="utf-8")
+            ly_lib.write_text(ly.removesuffix("\nmain\n"), encoding="utf-8", newline="\n")
+            shutil.copyfile(REPO_ROOT / "scripts/core-paths.sh", root / "core-paths.sh")
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            ensure_test_jq(fake_bin)
+            root_b = to_bash_path(root)
+            cache = root / "version-cache"
+            cache.write_text(
+                f"ts={int(time.time())}\nvsm=2.6.1\nxray=26.11.9\nsingbox=1.14.8\n"
+                "cloudflared=2026.11.2\nipv4=192.0.2.1\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+
+            result = run_bash(
+                f"""
+                export PATH='{to_bash_path(fake_bin)}':"$PATH"
+                set +e
+                source '{to_bash_path(ly_lib)}'
+                version_cache_path() {{ printf '%s' '{to_bash_path(cache)}'; }}
+                enter_alt_screen() {{ :; }}
+                query_raw_term_size() {{ return 1; }}
+                collect_dashboard_data() {{ read_version_cache; evaluate_update_flags; }}
+
+                check_open() (
+                  interactive=true
+                  local expected=$1 fail_cf=$2 gate='{root_b}/drawn-'"$1"
+                  fetch_github_latest_tag() {{
+                    printf '%s\n' "$1" >>'{root_b}/requests'
+                    until [[ -e $gate ]]; do sleep 0.02; done
+                    case $1 in
+                      */vps-sub-meter) printf '%s' "$expected" ;;
+                      */Xray-core) printf '26.11.9' ;;
+                      */sing-box) printf '1.14.8' ;;
+                      */cloudflared) ((fail_cf == 0)) && printf '2026.12.0' ;;
+                    esac
+                  }}
+                  render_main_menu() {{
+                    printf '%s %s %s\n' "$LATEST_VSM_VER" "$LATEST_CF_VER" "$version_check_incomplete"
+                    touch "$gate"
+                    if [[ $LATEST_VSM_VER == "$expected" ]]; then exit 0; fi
+                  }}
+                  main < <(sleep 2; printf '0\n')
+                )
+
+                check_open 2.6.2 0 >'{root_b}/first'
+                check_open 2.6.3 1 >'{root_b}/second'
+                grep -Fx '2.6.1 2026.11.2 0' '{root_b}/first' &&
+                grep -Fx '2.6.2 2026.12.0 0' '{root_b}/first' &&
+                grep -Fx '2.6.2 2026.12.0 0' '{root_b}/second' &&
+                grep -Fx '2.6.3 2026.12.0 1' '{root_b}/second' &&
+                [[ $(wc -l <'{root_b}/requests') == 8 ]]
+                """,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":
