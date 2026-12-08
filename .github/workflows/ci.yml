@@ -27,11 +27,11 @@ jobs:
             bash -n "$script"
           done
       - run: cargo clippy --all-targets --all-features -- -D warnings
-      - name: Ensure jq for the Bash menu test
+      - name: Ensure host utilities for integration tests
         run: |
-          if ! command -v jq >/dev/null; then
+          if ! command -v jq >/dev/null || ! command -v ss >/dev/null; then
             sudo apt-get update -qq
-            sudo apt-get install -y jq
+            sudo apt-get install -y jq iproute2
           fi
       - run: cargo test --all-targets
 

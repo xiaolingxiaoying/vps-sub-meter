@@ -281,12 +281,14 @@ cmd_sync_ufw() {
     echo "UFW 未安装，跳过防火墙规则同步。"
     return 0
   fi
-  if ! ufw status 2>/dev/null | grep -qi '^Status: active'; then
+  if ! LC_ALL=C ufw status 2>/dev/null | grep -qi '^Status: active'; then
     echo "UFW 未启用，跳过防火墙规则同步。"
     return 0
   fi
 
   ensure_host_state
+  local added
+  added=$(LC_ALL=C ufw show added) || return
   local desired=() spec
   for spec in "$@"; do
     if [[ "$spec" =~ ^[0-9]+(:[0-9]+)?/(tcp|udp)$ ]]; then
@@ -297,8 +299,18 @@ cmd_sync_ufw() {
     fi
   done
 
-  local prev_raw=()
-  mapfile -t prev_raw < <(jq -r '.ufw_rules[]? // empty' "$HOST_STATE" 2>/dev/null || true)
+  local prev_raw=() line owned_spec
+  while IFS= read -r line; do
+    [[ $line == 'ufw allow '* ]] || continue
+    owned_spec=${line#ufw allow }
+    owned_spec=${owned_spec%% comment *}
+    if [[ $owned_spec =~ ^[0-9]+(:[0-9]+)?/(tcp|udp)$ ]] && ufw_has_rule "$line" "$owned_spec" vps-sub-meter; then
+      prev_raw+=("$owned_spec")
+    elif [[ $owned_spec =~ ^[0-9]+/tcp$ ]] && ufw_has_rule "$line" "$owned_spec" vps-sub-meter-acme; then
+      ufw delete allow "$owned_spec" >/dev/null || return
+    fi
+  done <<<"$added"
+  added=$(LC_ALL=C ufw show added) || return
 
   local errs=0
   local kept=()
@@ -313,6 +325,7 @@ cmd_sync_ufw() {
       fi
     done
     if ((found == 0)); then
+      if ! ufw_has_rule "$added" "$old_spec" vps-sub-meter; then continue; fi
       if ufw delete allow "$old_spec" >/dev/null 2>&1; then
         printf '已移除旧 UFW 规则: %s\n' "$old_spec"
       else
@@ -326,6 +339,11 @@ cmd_sync_ufw() {
   local new_rules=("${kept[@]:-}")
   for d in "${desired[@]:-}"; do
     [[ -n "$d" ]] || continue
+    if ufw_has_rule "$added" "$d" vps-sub-meter; then
+      new_rules+=("$d")
+      continue
+    fi
+    if ufw_has_rule "$added" "$d"; then continue; fi
     if ufw allow "$d" comment "vps-sub-meter" >/dev/null 2>&1; then
       new_rules+=("$d")
     else
@@ -343,6 +361,46 @@ cmd_sync_ufw() {
   return "$errs"
 }
 
+ufw_has_rule() {
+  local rules=$1 spec=$2 comment=${3-} line
+  while IFS= read -r line; do
+    case "$line" in
+      "ufw allow $spec") [[ -z "$comment" ]] && return 0 ;;
+      "ufw allow $spec comment "*)
+        if [[ -z "$comment" || "$line" == "ufw allow $spec comment $comment" || "$line" == "ufw allow $spec comment '$comment'" ]]; then return 0; fi
+        ;;
+    esac
+  done <<<"$rules"
+  return 1
+}
+
+cmd_acme_issue() (
+  local port=${1:?missing ACME port} spec added helper
+  shift
+  [[ $port =~ ^[0-9]{1,5}$ && $((10#$port)) -gt 0 && $((10#$port)) -le 65535 ]] || return 2
+  spec="$port/tcp"
+  helper="$(dirname -- "${BASH_SOURCE[0]}")/cert.sh"
+  if [[ "$VSM_ROOT" == / ]]; then
+    . "${helper%/*}/operation-lock.sh"
+    vsm_lock_operation "$VSM_ROOT" || return
+  fi
+  if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status | grep -qi '^Status: active'; then
+    added=$(LC_ALL=C ufw show added) || return
+    if ! ufw_has_rule "$added" "$spec"; then
+      trap 'if ! ufw delete allow "$spec" >/dev/null; then echo "清理临时 ACME 防火墙规则失败: $spec" >&2; exit 1; fi' EXIT
+      ufw allow "$spec" comment vps-sub-meter-acme >/dev/null || return
+    fi
+  fi
+  bash "$helper" issue "$@"
+)
+
+lock_standalone_operation() {
+  if [[ "$VSM_ROOT" == / ]]; then
+    . "$(dirname -- "${BASH_SOURCE[0]}")/operation-lock.sh"
+    vsm_lock_operation "$VSM_ROOT"
+  fi
+}
+
 CMD="${1:-}"
 shift || true
 
@@ -351,9 +409,11 @@ case "$CMD" in
     cmd_tune_preview "$@"
     ;;
   tune-sysctl)
+    lock_standalone_operation
     cmd_tune_sysctl "$@"
     ;;
   restore-sysctl)
+    lock_standalone_operation
     cmd_restore_sysctl "$@"
     ;;
   apply-hy2)
@@ -377,7 +437,14 @@ EOF
     nft delete table inet "$TABLE" 2>/dev/null || true
     ;;
   sync-ufw)
+    lock_standalone_operation
     cmd_sync_ufw "$@"
+    ;;
+  reconcile-ufw)
+    cmd_sync_ufw "$@"
+    ;;
+  acme-issue)
+    cmd_acme_issue "$@"
     ;;
   *)
     echo "用法: $0 {tune-preview [--json]|tune-sysctl [--keys k1,k2]|restore-sysctl|apply-hy2|cleanup-hy2|sync-ufw}" >&2

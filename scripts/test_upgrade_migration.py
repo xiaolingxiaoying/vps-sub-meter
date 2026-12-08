@@ -387,9 +387,9 @@ mkdir "$WORK_DIR"
 BACKUP="$root/backup.tar.gz"
 create_verified_backup "$root" "$BACKUP"
 capture_upgrade_rollback "$root" "$WORK_DIR/rollback" v2
+ROLLBACK_DIR="$WORK_DIR/rollback"
 UPGRADE_ROLLBACK=1
-UPGRADE_TOUCHED_SERVICES=1
-UPGRADE_PUBLISHED=0
+touch "$ROLLBACK_DIR/touched-services"
 trap 'finish_upgrade "$?" "$root"' EXIT
 printf new >"$root/usr/local/bin/vps-sub-meter"
 printf new >"$root/etc/vps-sub-meter/config.toml"

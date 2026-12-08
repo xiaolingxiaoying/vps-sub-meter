@@ -815,6 +815,19 @@ print_auto_status() {
 }
 
 case "$CMD" in
+  issue|self-signed|reload|sync|renew|auto-renew|auto-enable|auto-disable)
+    if [[ "$VSM_ROOT" == / && "$CERT_BASE" == /var/lib/vps-sub-meter/certificates && -f "$(dirname -- "${BASH_SOURCE[0]}")/operation-lock.sh" ]]; then
+      . "$(dirname -- "${BASH_SOURCE[0]}")/operation-lock.sh"
+      vsm_lock_operation "$VSM_ROOT"
+      if [[ -e /var/lib/vps-sub-meter/.apply-rollback.json ]]; then
+        echo '部署事务等待恢复，请先运行 vsm recover。' >&2
+        exit 2
+      fi
+    fi
+    ;;
+esac
+
+case "$CMD" in
   status)
     cert_root=/
     if [[ ${1:-} == --root ]]; then cert_root=${2:?missing root}; shift 2; fi

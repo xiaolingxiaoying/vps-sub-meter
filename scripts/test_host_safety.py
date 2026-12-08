@@ -1,4 +1,5 @@
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -141,7 +142,36 @@ else:
 
 
 class HostSafetyTests(unittest.TestCase):
-    def test_argo_setup_rejects_unverified_cloudflared_before_installing(self):
+    def test_failed_acme_issue_only_removes_its_temporary_ufw_rule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helpers = root / "helpers"
+            helpers.mkdir()
+            shutil.copyfile(REPO_ROOT / "scripts/net.sh", helpers / "net.sh")
+            (helpers / "cert.sh").write_text("exit 41\n", encoding="utf-8", newline="\n")
+            ufw = helpers / "ufw"
+            ufw.write_text(textwrap.dedent('''\
+                #!/bin/sh
+                case "$1" in
+                  status) echo 'Status: active' ;;
+                  show) echo "ufw allow 25443/tcp comment 'vps-sub-meter'" ;;
+                  *) printf '%s\\n' "$*" >>"$VSM_TEST_UFW_LOG" ;;
+                esac
+            '''), encoding="utf-8", newline="\n")
+            ufw.chmod(0o755)
+            log = root / "ufw.log"
+            result = run_bash(
+                f"PATH='{to_bash_path(helpers)}':$PATH VSM_ROOT='{to_bash_path(root)}' "
+                f"VSM_TEST_UFW_LOG='{to_bash_path(log)}' "
+                f"bash '{to_bash_path(helpers / 'net.sh')}' acme-issue 80 fixture.example"
+            )
+            self.assertEqual(result.returncode, 41, result.stdout + result.stderr)
+            self.assertEqual(log.read_text().splitlines(), [
+                "allow 80/tcp comment vps-sub-meter-acme",
+                "delete allow 80/tcp",
+            ])
+
+    def test_argo_prepare_rejects_unverified_cloudflared_before_installing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake_bin = root / "bin"
@@ -157,7 +187,7 @@ class HostSafetyTests(unittest.TestCase):
 
             result = run_bash(
                 f"PATH='{to_bash_path(fake_bin)}':$PATH VSM_ROOT='{to_bash_path(root)}' "
-                f"bash '{to_bash_path(REPO_ROOT / 'scripts/argo.sh')}' setup --token-stdin <<<'fixture'"
+                f"bash '{to_bash_path(REPO_ROOT / 'scripts/argo.sh')}' prepare-connector /dev/null"
             )
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("SHA-256 校验失败", result.stderr)
@@ -223,6 +253,11 @@ esac""",
             )
 
             binary.write_bytes(b"initial binary")
+            rejected = run_bash(install)
+            self.assertEqual(rejected.returncode, 2, rejected.stderr)
+            self.assertFalse(root.exists())
+            shutil.copytree(REPO_ROOT / "scripts", scripts, dirs_exist_ok=True)
+            shutil.copytree(REPO_ROOT / "templates", bundle / "templates")
             first = run_bash(install)
             self.assertEqual(first.returncode, 0, first.stderr)
             self.assertEqual(installed.read_bytes(), b"initial binary")
@@ -232,6 +267,11 @@ esac""",
             runtime_ledger = host_state.parent / "runtime" / legacy_ledger.name
             ledger = b'{"accumulated_rx": 123}'
             legacy_ledger.write_bytes(ledger)
+            overrides = root / "etc/vps-sub-meter/templates"
+            (overrides / "mihomo.yaml").write_text("custom: true\n", encoding="utf-8")
+            bundled = bundle / "templates/sing-box.json"
+            shutil.copyfile(bundled, overrides / "sing-box.json")
+            bundled.write_text('{"new-default": true}\n', encoding="utf-8")
 
             binary.write_bytes(b"replacement binary")
             second = run_bash(install)
@@ -240,6 +280,8 @@ esac""",
             self.assertEqual(host_state.read_bytes(), recorded)
             self.assertFalse(legacy_ledger.exists())
             self.assertEqual(runtime_ledger.read_bytes(), ledger)
+            self.assertEqual((overrides / "mihomo.yaml").read_text(encoding="utf-8"), "custom: true\n")
+            self.assertFalse((overrides / "sing-box.json").exists())
 
     def test_release_workflow_injects_public_key_before_bundling(self):
         yml = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")

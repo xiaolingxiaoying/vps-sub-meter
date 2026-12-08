@@ -19,16 +19,18 @@ usage() {
 
 选项:
   --check             仅检查当前部署版本与迁移兼容性，不修改任何文件或服务
+  --recover           从磁盘快照恢复中断的升级
   --local-dir <dir>   从本地构建目录升级（需包含 vps-sub-meter、scripts/、templates/）
   --from-source       从 GitHub 仓库拉取源码构建并升级（无需等待预编译 Release）
   --branch <name>     配合 --from-source 指定分支（默认 dev）
   --release-only     仅使用已签名的发行包，不回退为源码构建
-  --force-templates   强制用新版覆盖 /etc/vps-sub-meter/templates/*
+  --force-templates   清除三个受支持模板的用户覆盖，恢复发行默认版本
   -h, --help          显示此帮助
 EOF
 }
 
 CHECK_ONLY=0
+RECOVER_ONLY=0
 LOCAL_DIR=""
 FROM_SOURCE=0
 SOURCE_BRANCH="dev"
@@ -38,6 +40,7 @@ RELEASE_ONLY=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check) CHECK_ONLY=1; shift ;;
+    --recover) RECOVER_ONLY=1; shift ;;
     --local-dir) LOCAL_DIR=${2:?missing dir}; shift 2 ;;
     --from-source) FROM_SOURCE=1; shift ;;
     --branch) SOURCE_BRANCH=${2:?missing branch}; shift 2 ;;
@@ -170,7 +173,7 @@ capture_upgrade_rollback() {
   local -a paths=(
     etc/vps-sub-meter usr/local/lib/vps-sub-meter
     usr/local/bin/{vps-sub-meter,vsm,ly,.vps-sub-meter.new,.vsm.new}
-    var/lib/vps-sub-meter/{host-state,serve-auth,current,cert-renew-status,migration-state,traffic-state}.json
+    var/lib/vps-sub-meter/{host-state,serve-auth,current,applied-config,cert-renew-status,migration-state,traffic-state}.json
     var/lib/vps-sub-meter/runtime/traffic-state.json
     var/lib/vps-sub-meter/{certificates,generations,.migration-stage}
     etc/letsencrypt/renewal-hooks/deploy/vps-sub-meter-deploy-hook
@@ -312,14 +315,27 @@ finish_upgrade() {
   # Leave the recovery archive on disk if restoring the previous version fails.
   if ((status && UPGRADE_ROLLBACK)); then
     echo "升级失败，正在恢复升级前的项目文件与服务..." >&2
-    if ! restore_upgrade_rollback "$root" "$WORK_DIR/rollback" "$UPGRADE_TOUCHED_SERVICES" "$UPGRADE_PUBLISHED"; then
-      echo "升级回滚未完成，恢复快照保留于 $WORK_DIR/rollback，升级前备份位于 $BACKUP。" >&2
+    if ! recover_saved_upgrade "$root" "$ROLLBACK_DIR"; then
+      echo "升级回滚未完成，恢复快照保留于 $ROLLBACK_DIR，升级前备份位于 $BACKUP。" >&2
       exit "$status"
     fi
     echo "已恢复升级前的项目文件与服务。" >&2
   fi
+  if [[ -n ${ROLLBACK_STAGE:-} ]]; then rm -rf -- "$ROLLBACK_STAGE"; fi
   rm -rf -- "$WORK_DIR"
   exit "$status"
+}
+
+recover_saved_upgrade() {
+  local root=$1 snapshot=$2 touched=0 published=0 prefix=${1%/}
+  [[ -d "$snapshot" && ! -L "$snapshot" ]] || return 2
+  if [[ -e "$snapshot/touched-services" ]]; then touched=1; fi
+  if [[ -e "$snapshot/firewall-phase" ]]; then published=1; fi
+  if [[ -e "$prefix/var/lib/vps-sub-meter/.apply-rollback.json" ]]; then
+    "$prefix/usr/local/bin/vps-sub-meter" recover || return
+  fi
+  restore_upgrade_rollback "$root" "$snapshot" "$touched" "$published" || return
+  rm -rf -- "$snapshot"
 }
 
 caddy_is_shared() {
@@ -659,7 +675,7 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
 fi
 
 # Default upgrade MUST use signed precompiled release artifacts; source builds require explicit --from-source.
-if [[ -z "$LOCAL_DIR" && "$FROM_SOURCE" -eq 0 && "$VSM_PUBLIC_KEY_PEM" == @* ]]; then
+if [[ "$RECOVER_ONLY" -eq 0 && -z "$LOCAL_DIR" && "$FROM_SOURCE" -eq 0 && "$VSM_PUBLIC_KEY_PEM" == @* ]]; then
   echo "此升级脚本未嵌入发布公钥，无法验证 Release 工件。请使用可信来源的 Release 升级脚本，或显式附加 --from-source。" >&2
   exit 2
 fi
@@ -680,12 +696,31 @@ case "${ID}" in
 esac
 
 EXISTING_GEN=$(detect_local_generation)
-if [[ "$EXISTING_GEN" == "none" ]]; then
+ROLLBACK_DIR=/var/lib/vps-sub-meter/.upgrade-rollback
+if [[ "$EXISTING_GEN" == "none" && ! -d "$ROLLBACK_DIR" && $RECOVER_ONLY -eq 0 ]]; then
   echo "未检测到任何历史或现行部署（/etc/vps-sub-meter、/etc/sbctl 或 /etc/sub-srv）。请使用 install.sh 全新安装。" >&2
   exit 3
 fi
 
-# Serialize upgrades while allowing the Rust apply phase to take its own operation lock.
+if ((RECOVER_ONLY)); then
+  if [[ ! -d "$ROLLBACK_DIR" ]]; then
+    echo '当前无待恢复的程序升级。'
+    exit 0
+  fi
+  lock_helper=/usr/local/lib/vps-sub-meter/operation-lock.sh
+  if [[ ! -f "$lock_helper" ]]; then lock_helper="$(dirname -- "$0")/operation-lock.sh"; fi
+  . "$lock_helper"
+  vsm_lock_operation / upgrade
+  if [[ -d "$ROLLBACK_DIR" ]]; then
+    recover_saved_upgrade / "$ROLLBACK_DIR"
+    echo '已恢复上次程序升级前的部署。'
+  else
+    echo '当前无待恢复的程序升级。'
+  fi
+  exit 0
+fi
+
+# Serialize the packaging phase separately from the deployment mutation phase.
 exec {upgrade_lock_fd}>/run/lock/vps-sub-meter-upgrade.lock
 if ! flock -n "$upgrade_lock_fd"; then
   echo "另一项升级正在运行。" >&2
@@ -694,12 +729,11 @@ fi
 
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-  ca-certificates curl jq openssl socat tar unzip nftables >/dev/null
+  ca-certificates curl jq openssl socat tar unzip nftables iproute2 >/dev/null
 
 WORK_DIR=$(mktemp -d)
 UPGRADE_ROLLBACK=0
-UPGRADE_TOUCHED_SERVICES=0
-UPGRADE_PUBLISHED=0
+ROLLBACK_STAGE=""
 trap 'finish_upgrade "$?" /' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -767,6 +801,17 @@ else
   STAGE_DIR="$WORK_DIR"
 fi
 
+# Hold the same lock as apply, token updates and checkpoints throughout snapshot/restore.
+if [[ $("$STAGE_DIR/vps-sub-meter" operation-lock-version) != 1 ]]; then
+  echo "候选程序不支持升级操作锁，已中止升级。" >&2
+  exit 2
+fi
+. "$STAGE_DIR/scripts/operation-lock.sh"
+vsm_lock_operation / upgrade
+if [[ -d "$ROLLBACK_DIR" ]]; then recover_saved_upgrade / "$ROLLBACK_DIR"; fi
+"$STAGE_DIR/vps-sub-meter" recover
+EXISTING_GEN=$(detect_local_generation)
+
 # 1. Verify the backup and rollback snapshot before mutating project state
 BACKUP="/root/pre-vsm-upgrade-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
 if ! create_verified_backup "/" "$BACKUP"; then
@@ -774,15 +819,18 @@ if ! create_verified_backup "/" "$BACKUP"; then
   exit 2
 fi
 [[ -f "$BACKUP" ]] && echo "已校验并创建升级前配置与账本备份: $BACKUP"
-if ! capture_upgrade_rollback / "$WORK_DIR/rollback" "$EXISTING_GEN"; then
+ROLLBACK_STAGE=$(mktemp -d /var/lib/vps-sub-meter/.upgrade-stage.XXXXXX)
+if ! capture_upgrade_rollback / "$ROLLBACK_STAGE/rollback" "$EXISTING_GEN"; then
   echo "无法创建升级回滚快照，已中止升级。" >&2
   exit 2
 fi
+mv -T -- "$ROLLBACK_STAGE/rollback" "$ROLLBACK_DIR"
 UPGRADE_ROLLBACK=1
+sync -f "$ROLLBACK_DIR"
 
 # 2. Install binaries, modular scripts & templates (preserving existing v2 user config/templates unless forced)
 INSTALL_FLAGS=(--local-dir "$STAGE_DIR")
-if [[ "$FORCE_TEMPLATES" -eq 1 || "$EXISTING_GEN" != "v2" ]]; then
+if [[ "$FORCE_TEMPLATES" -eq 1 ]]; then
   INSTALL_FLAGS+=(--force-templates)
 fi
 bash "$STAGE_DIR/scripts/install.sh" "${INSTALL_FLAGS[@]}"
@@ -796,7 +844,7 @@ if [[ "$EXISTING_GEN" != "v2" ]]; then
   /usr/local/bin/vsm status >/dev/null
 fi
 
-needed_cores=$(/usr/local/bin/vsm plan --json 2>/dev/null | jq -r '[.required_cores[] | select(.enabled and (.name == "xray" or .name == "sing-box")) | .name] | join(",")' 2>/dev/null || echo "xray,sing-box")
+needed_cores=$(/usr/local/bin/vsm plan --json | jq -er '[.required_cores[] | select(.enabled and (.name == "xray" or .name == "sing-box")) | .name] | join(",")')
 [[ -n "$needed_cores" ]] || needed_cores="none"
 bash /usr/local/lib/vps-sub-meter/cores.sh ensure --cores "$needed_cores"
 if [[ -e /etc/sysctl.d/99-vps-sub-meter.conf ]]; then
@@ -804,9 +852,9 @@ if [[ -e /etc/sysctl.d/99-vps-sub-meter.conf ]]; then
 fi
 
 # 5. Reconcile certificates & cleanly retire Gen 1 / Gen 2 services before `vsm apply`
-DOMAIN_VAL=$(awk -F'"' '/^domain[[:space:]]*=/{print $2; exit}' /etc/vps-sub-meter/config.toml || true)
-CERT_MODE=$(/usr/local/bin/vsm config show | jq -r '.server.cert_mode // "auto"')
-PUBLIC_IP_VAL=$(awk -F'"' '/^public_ip[[:space:]]*=/{print $2; exit}' /etc/vps-sub-meter/config.toml || true)
+cert_plan=$(/usr/local/bin/vsm plan --json)
+CERT_MODE=$(jq -er '.cert_source' <<<"$cert_plan")
+DOMAIN_VAL=$(jq -r 'if .mode == "ip" then "" else .tls_sni end' <<<"$cert_plan")
 LEGACY_CERT_MODE=""
 if [[ -r /etc/sbctl/config.toml ]]; then
   LEGACY_CERT_MODE=$(awk -F'"' '/^certificate_mode[[:space:]]*=/{print $2; exit}' /etc/sbctl/config.toml || true)
@@ -845,7 +893,8 @@ import_legacy_sbctl_cert() {
   chmod 0640 "${dst}/fullchain.pem" "${dst}/privkey.pem"
 }
 
-UPGRADE_TOUCHED_SERVICES=1
+: >"$ROLLBACK_DIR/touched-services"
+sync -f "$ROLLBACK_DIR"
 retire_unit() {
   systemctl disable --now "$1" 2>/dev/null || true
 }
@@ -886,7 +935,7 @@ elif [[ "$EXISTING_GEN" == "sub-srv-v1" ]]; then
   fi
 fi
 
-if [[ "$CERT_MODE" == external ]]; then
+if [[ "$CERT_MODE" == external-* ]]; then
   echo "外部证书将随配置事务校验并同步。"
 elif [[ -z "$DOMAIN_VAL" ]]; then
   if ! cert_pair_valid "www.bing.com"; then
@@ -900,10 +949,8 @@ elif ! cert_pair_valid "$DOMAIN_VAL"; then
   elif [[ "$LEGACY_CERT_MODE" == "self-signed" ]]; then
     bash /usr/local/lib/vps-sub-meter/cert.sh self-signed "$DOMAIN_VAL"
   else
-    if ! bash /usr/local/lib/vps-sub-meter/cert.sh issue "$DOMAIN_VAL"; then
-      echo "警告: 自动申请 ACME 证书失败（可能受防火墙 80 端口或 CDN 代理影响），已自动签发临时自签证书以确保服务可用。" >&2
-      bash /usr/local/lib/vps-sub-meter/cert.sh self-signed "$DOMAIN_VAL"
-    fi
+    acme_port=$(jq -er '.listeners[] | select(.purpose == "acme-http01") | .port' <<<"$cert_plan")
+    bash /usr/local/lib/vps-sub-meter/net.sh acme-issue "$acme_port" "$DOMAIN_VAL"
   fi
 fi
 
@@ -913,13 +960,16 @@ find /var/lib/vps-sub-meter/certificates -type d -exec chmod 0750 {} +
 find /var/lib/vps-sub-meter/certificates -type f -exec chmod 0640 {} +
 
 # 6. Apply and verify the new version. The EXIT trap restores the pre-upgrade state on failure.
-/usr/local/bin/vsm apply
-UPGRADE_PUBLISHED=1
+apply_args=(apply)
 if [[ "$EXISTING_GEN" == sbctl && -s /etc/cloudflared/sbctl-argo.token ]] \
    && /usr/local/bin/vsm config show | jq -e '.argo.enabled' >/dev/null; then
-  bash /usr/local/lib/vps-sub-meter/argo.sh setup --token-stdin <<<"$(cat /etc/cloudflared/sbctl-argo.token)"
+  apply_args+=(--argo-token-from /etc/cloudflared/sbctl-argo.token)
 fi
+: >"$ROLLBACK_DIR/firewall-phase"
+sync -f "$ROLLBACK_DIR"
+/usr/local/bin/vsm "${apply_args[@]}"
 /usr/local/bin/vsm status
+mv -T -- "$ROLLBACK_DIR" "$ROLLBACK_STAGE/committed"
 UPGRADE_ROLLBACK=0
 if [[ "$EXISTING_GEN" == sub-srv-v1 ]]; then
   echo "已为旧版订阅生成新令牌，请重新导入订阅。"

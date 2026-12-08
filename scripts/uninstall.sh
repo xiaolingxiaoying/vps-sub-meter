@@ -119,6 +119,12 @@ if [[ "$YES" -eq 0 ]]; then
   fi
 fi
 
+if [[ "$ROOT" == / && -f /usr/local/lib/vps-sub-meter/operation-lock.sh ]]; then
+  . /usr/local/lib/vps-sub-meter/operation-lock.sh
+  vsm_lock_operation "$ROOT"
+  /usr/local/bin/vps-sub-meter recover
+fi
+
 # 1. 卸载前自动备份（保留配置或显式 --no-backup 时跳过）
 BACKUP_CREATED=""
 if [[ "$KEEP_CONFIG" -eq 0 && "$NO_BACKUP" -eq 0 ]]; then
@@ -165,7 +171,10 @@ if [[ "$ROOT" == "/" ]] && command -v nft >/dev/null 2>&1; then
   nft delete table inet vps_sub_meter_hy2 2>/dev/null || true
 fi
 
-if [[ "$ROOT" == "/" ]] && command -v ufw >/dev/null 2>&1; then
+net_helper="${prefix}/usr/local/lib/vps-sub-meter/net.sh"
+if [[ "$ROOT" == "/" && -x "$net_helper" && -f /usr/local/lib/vps-sub-meter/operation-lock.sh ]]; then
+  VSM_ROOT="$ROOT" bash "$net_helper" sync-ufw
+elif [[ "$ROOT" == "/" ]] && command -v ufw >/dev/null 2>&1; then
   if ufw status 2>/dev/null | grep -qi '^Status: active'; then
     if ((HAS_HOST_STATE)); then
       mapfile -t recorded_rules < <(jq -r '.ufw_rules[]? // empty' "$HOST_STATE" 2>/dev/null || true)
@@ -187,7 +196,6 @@ if [[ "$ROOT" == "/" ]] && command -v ufw >/dev/null 2>&1; then
   fi
 fi
 
-net_helper="${prefix}/usr/local/lib/vps-sub-meter/net.sh"
 if ((HAS_HOST_STATE)) && [[ -x "$net_helper" ]] && jq -e '.sysctl.keys | length > 0' "$HOST_STATE" >/dev/null 2>&1; then
   VSM_ROOT="$ROOT" bash "$net_helper" restore-sysctl || true
 elif [[ -e "${prefix}/etc/sysctl.d/99-vps-sub-meter.conf" || -L "${prefix}/etc/sysctl.d/99-vps-sub-meter.conf" ]]; then
@@ -228,7 +236,14 @@ fi
 rm -f "${prefix}/usr/local/bin/vps-sub-meter" \
       "${prefix}/usr/local/bin/vsm" \
       "${prefix}/usr/local/bin/ly"
-rm -rf "${prefix}/usr/local/lib/vps-sub-meter"
+lib_dir="${prefix}/usr/local/lib/vps-sub-meter"
+if ((KEEP_CORES)); then
+  rm -f -- "$lib_dir"/{ly.sh,cores.sh,cert.sh,net.sh,argo.sh,migrate-sbctl.sh,migrate_legacy.py,upgrade.sh,uninstall.sh,operation-lock.sh}
+  rm -rf -- "$lib_dir/defaults"
+  if [[ -d "$lib_dir" ]]; then rmdir -- "$lib_dir" 2>/dev/null || true; fi
+else
+  rm -rf -- "$lib_dir"
+fi
 
 # 7. 读取并清理账号/用户组记录（先于删除 host-state.json）
 created_accounts=()
@@ -244,10 +259,10 @@ if [[ "$KEEP_CONFIG" -eq 1 ]]; then
     rm -f "${prefix}/var/lib/vps-sub-meter/runtime/serve-ready.json"
   fi
   rm -f "${prefix}/var/lib/vps-sub-meter/current.json" \
+        "${prefix}/var/lib/vps-sub-meter/applied-config.json" \
         "${prefix}/var/lib/vps-sub-meter/serve-auth.json" \
         "${prefix}/var/lib/vps-sub-meter/cert-renew-status.json" \
-        "${prefix}/var/lib/vps-sub-meter/serve-ready.json" \
-        "${prefix}/var/lib/vps-sub-meter/.operation.lock"
+        "${prefix}/var/lib/vps-sub-meter/serve-ready.json"
   rm -rf "${prefix}/var/lib/vps-sub-meter/generations" \
          "${prefix}/var/lib/vps-sub-meter/acme-webroot" \
          "${prefix}/var/lib/vps-sub-meter/certificates"

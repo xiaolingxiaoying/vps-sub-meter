@@ -11,9 +11,7 @@ CMD="${1:-}"
 shift || true
 ARGO_DIR="${prefix}/etc/cloudflared"
 TOKEN_FILE="${ARGO_DIR}/vps-sub-meter-argo.token"
-INGRESS_FILE="${ARGO_DIR}/vps-sub-meter-argo.yml"
 ARGO_UNIT="vps-sub-meter-argo.service"
-UNIT_FILE="${prefix}/etc/systemd/system/${ARGO_UNIT}"
 MANAGED_CF="${prefix}/usr/local/lib/vps-sub-meter/bin/cloudflared"
 HOST_STATE="${prefix}/var/lib/vps-sub-meter/host-state.json"
 
@@ -95,90 +93,6 @@ install_cloudflared() (
   chmod 0755 "$candidate" || return
   mv -fT -- "$candidate" "$MANAGED_CF" || return
   record_cloudflared_state "managed" "/usr/local/lib/vps-sub-meter/bin/cloudflared"
-)
-
-render_ingress() {
-  local config=$1 secrets=$2
-  jq --slurpfile keys "$secrets" '
-    def trimmed: gsub("^\\s+|\\s+$"; "");
-    def is_ip_host: length == 0 or contains(":") or test("^([0-9]+\\.){3}[0-9]+$");
-    def regex_literal: explode | map(. as $c | if ("\\.^$|?*+()[]{}" | explode | index($c)) == null then [$c] else [92, $c] end) | add | implode;
-    def origin_host:
-      if . == "0.0.0.0" then "127.0.0.1" elif . == "::" then "[::1]"
-      elif contains(":") then "[\(.)]" else . end;
-    . as $cfg | .argo as $argo |
-    if $argo.enabled | not then error("Argo 尚未启用") else
-    {ingress: ([
-      {hostname: ($argo.sub_domain | trimmed | ascii_downcase), path: "^/sub(/|$)", service: "http://127.0.0.1:\($argo.loopback_sub_port)"}
-    ] + [ $argo.ws_inbounds[] | . as $ws |
-      ($keys[0].argo_ws[$ws.id].path // error("缺少 Argo WS 路径，请先运行 vsm apply")) | split("?")[0] as $path |
-      if ($path | startswith("/")) | not then error("Argo WS 路径必须以 / 开头") else
-        {hostname: ($argo.tunnel_domain | trimmed | ascii_downcase), path: "^\($path | regex_literal)$", service: "\(if $ws.tls then "https" else "http" end)://\($ws.listen | origin_host):\($ws.port)"}
-        + if $ws.tls then ($cfg.domain | trimmed | if is_ip_host then "www.bing.com" else . end) as $sni |
-          {originRequest: {originServerName: $sni, caPool: "/var/lib/vps-sub-meter/certificates/\($sni)/fullchain.pem"}}
-          else {} end
-      end
-    ] + [{service: "http_status:404"}])} end
-  ' <<<"$config"
-}
-
-configure_connector() (
-  set -e
-  umask 077
-  local force_restart=$1 candidate_token=${2:-} staging config changed=0 cf_bin cf_exec
-  cf_bin=$(resolve_cloudflared)
-  cf_exec="$cf_bin"
-  [[ "$VSM_ROOT" != "/" ]] && cf_exec="${prefix}/${cf_bin#/}"
-
-  config=$("${prefix}/usr/local/bin/vps-sub-meter" --root "$VSM_ROOT" config show)
-  staging=$(mktemp -d "$ARGO_DIR/.vsm-argo.XXXXXX")
-  trap 'rm -rf -- "$staging"' EXIT
-  render_ingress "$config" "${prefix}/etc/vps-sub-meter/secrets.json" >"$staging/ingress.yml"
-  "$cf_exec" tunnel --config "$staging/ingress.yml" ingress validate >/dev/null
-
-  cat >"$staging/unit" <<EOF
-[Unit]
-Description=vps-sub-meter Cloudflare Tunnel (HTTP/2 TCP)
-After=network-online.target vps-sub-meter.service vps-sub-meter-xray.service vps-sub-meter-singbox.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=${cf_bin} tunnel --config /etc/cloudflared/vps-sub-meter-argo.yml --no-autoupdate --no-prechecks --protocol http2 --edge-ip-version 4 --metrics 127.0.0.1:20241 run --token-file /etc/cloudflared/vps-sub-meter-argo.token
-Restart=on-failure
-RestartSec=5s
-TimeoutStopSec=35s
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=true
-ReadOnlyPaths=/etc/cloudflared
-
-[Install]
-WantedBy=multi-user.target
-EOF
-  if [[ -n $candidate_token ]]; then
-    mv -fT "$candidate_token" "$TOKEN_FILE"
-  fi
-  if ! cmp -s "$staging/ingress.yml" "$INGRESS_FILE"; then
-    mv -fT "$staging/ingress.yml" "$INGRESS_FILE"
-    changed=1
-  fi
-  if ! cmp -s "$staging/unit" "$UNIT_FILE"; then
-    install -m 0644 "$staging/unit" "$UNIT_FILE"
-    if [[ "$VSM_ROOT" == "/" ]]; then
-      systemctl daemon-reload
-    fi
-    changed=1
-  fi
-  if [[ "$VSM_ROOT" == "/" ]]; then
-    if [[ $force_restart == 1 ]]; then
-      systemctl enable "$ARGO_UNIT"
-      systemctl restart "$ARGO_UNIT"
-    elif [[ $changed == 1 ]]; then
-      systemctl try-restart "$ARGO_UNIT"
-    fi
-  fi
 )
 
 probe_subscription() {
@@ -547,16 +461,18 @@ cmd_ips_clear() {
 }
 
 case "$CMD" in
+  prepare-connector)
+    ingress=${1:?missing staged ingress file}
+    install_cloudflared
+    bin=$(resolve_cloudflared)
+    "${prefix}$bin" tunnel --config "$ingress" ingress validate >&2
+    printf '%s\n' "$bin"
+    ;;
   setup)
+    vsm_bin="${prefix}/usr/local/bin/vps-sub-meter"
     if [[ ${1:-} == --reuse-token ]]; then
-      if [[ ! -s $TOKEN_FILE ]] || [[ -z $(tr -d '[:space:]' <"$TOKEN_FILE") ]]; then
-        echo '未找到已保存的 Tunnel Token，请输入新的 Token' >&2
-        exit 2
-      fi
-      install_cloudflared
-      configure_connector 1
-      echo 'Argo 连接器已使用已保存的 Token 启动。'
-      exit 0
+      [[ -s $TOKEN_FILE ]] || { echo '未找到已保存的 Tunnel Token' >&2; exit 2; }
+      exec "$vsm_bin" --root "$VSM_ROOT" apply
     fi
     token=''
     if [[ $# -eq 1 && $1 == --token-stdin ]]; then
@@ -569,38 +485,27 @@ case "$CMD" in
       exit 2
     fi
     [[ -n $token ]] || { echo 'Cloudflare Tunnel Token 不能为空' >&2; exit 2; }
-    install_cloudflared
-    mkdir -p "$ARGO_DIR"
-    umask 077
-    token_tmp=$(mktemp "$ARGO_DIR/.vsm-argo-token.XXXXXX")
-    trap 'rm -f -- "$token_tmp"' EXIT
-    printf '%s\n' "$token" >"$token_tmp"
-    configure_connector 1 "$token_tmp"
+    exec "$vsm_bin" --root "$VSM_ROOT" apply --argo-token-from /dev/stdin <<<"$token"
     ;;
   refresh)
-    if [[ ! -s $TOKEN_FILE ]] || [[ -z $(tr -d '[:space:]' <"$TOKEN_FILE") ]]; then
+    if [[ ! -s $TOKEN_FILE ]]; then
       if [[ ${1:-} == --require-token ]]; then
         echo '尚未配置 Tunnel Token，请先执行「配置并启用」' >&2
         exit 2
       fi
       exit 0
     fi
-    configure_connector 0
-    if [[ ${1:-} == --require-token ]]; then
-      if systemctl is-active --quiet "$ARGO_UNIT" 2>/dev/null; then
-        echo 'Argo 回源规则已同步，连接器运行正常。'
-      else
-        echo 'Argo 回源规则已同步，但连接器当前未运行（可执行「配置并启用」启动）。'
-      fi
-    fi
+    exec "${prefix}/usr/local/bin/vps-sub-meter" --root "$VSM_ROOT" apply
     ;;
   check)
     check_connector
     ;;
   disable)
-    if [[ "$VSM_ROOT" == "/" ]]; then
-      systemctl disable --now "$ARGO_UNIT" 2>/dev/null || true
-    fi
+    vsm_bin="${prefix}/usr/local/bin/vps-sub-meter"
+    current=$("$vsm_bin" --root "$VSM_ROOT" config show --with-revision)
+    revision=$(jq -er '.base_revision' <<<"$current")
+    jq -c '.config | .argo.enabled = false' <<<"$current" |
+      "$vsm_bin" --root "$VSM_ROOT" config apply --if-revision "$revision"
     ;;
   ips-path)
     resolve_preferred_ips_file

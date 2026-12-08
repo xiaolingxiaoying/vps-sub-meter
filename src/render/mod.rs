@@ -3,6 +3,57 @@
 pub mod client;
 pub mod server;
 
+pub(crate) fn compile_argo_ingress(
+    config: &Config,
+    secrets: &Secrets,
+    paths: &CertPaths,
+) -> Result<Vec<u8>, CompileError> {
+    use serde_json::json;
+    let mut ingress = vec![json!({
+        "hostname": config.argo.sub_domain.trim().to_ascii_lowercase(),
+        "path": "^/sub(/|$)",
+        "service": format!("http://127.0.0.1:{}", config.argo.loopback_sub_port)
+    })];
+    for ws in &config.argo.ws_inbounds {
+        let secret = secrets
+            .argo_ws
+            .get(&ws.id)
+            .ok_or_else(|| CompileError::Format("缺少 Argo WS 路径".into()))?;
+        let path = secret.path.split('?').next().unwrap_or_default();
+        if !path.starts_with('/') {
+            return Err(CompileError::Format("Argo WS 路径必须以 / 开头".into()));
+        }
+        let mut pattern = String::from("^");
+        for ch in path.chars() {
+            if r"\.^$|?*+()[]{}".contains(ch) {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        pattern.push('$');
+        let host = match ws.listen.as_str() {
+            "0.0.0.0" => "127.0.0.1".into(),
+            "::" => "[::1]".into(),
+            host if host.contains(':') => format!("[{host}]"),
+            host => host.to_owned(),
+        };
+        let scheme = if ws.tls { "https" } else { "http" };
+        let mut rule = json!({
+            "hostname": config.argo.tunnel_domain.trim().to_ascii_lowercase(),
+            "path": pattern,
+            "service": format!("{scheme}://{host}:{}", ws.port)
+        });
+        if ws.tls {
+            rule["originRequest"] =
+                json!({ "originServerName": config.tls_sni(), "caPool": paths.fullchain });
+        }
+        ingress.push(rule);
+    }
+    ingress.push(json!({ "service": "http_status:404" }));
+    serde_json::to_vec_pretty(&json!({ "ingress": ingress }))
+        .map_err(|error| CompileError::Format(error.to_string()))
+}
+
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
@@ -197,7 +248,15 @@ pub fn compile_all_for_target(
         .argo
         .enabled
         .then(|| client::load_argo_preferred_entries(source_root, config));
-    compile_deployment(source_root, target_root, config, secrets, preferred)
+    let templates = client::ClientTemplates::load(source_root);
+    compile_deployment(
+        source_root,
+        target_root,
+        config,
+        secrets,
+        preferred,
+        &templates,
+    )
 }
 
 pub(crate) fn compile_deployment(
@@ -206,15 +265,16 @@ pub(crate) fn compile_deployment(
     config: &Config,
     secrets: &Secrets,
     preferred: Option<Vec<client::ArgoPreferredEntry>>,
+    templates: &client::ClientTemplates,
 ) -> Result<CompiledDeployment, CompileError> {
     config.validate()?;
     let certs = cert_paths_for_target(target_root, config);
     let xray_server = server::compile_xray_server(config, secrets, &certs)?;
     let singbox_server = server::compile_singbox_server(config, secrets, &certs)?;
-    let clients = client::compile_direct_clients(source_root, config, secrets)?;
+    let clients = client::compile_direct_with_templates(source_root, config, secrets, templates)?;
     let argo_clients = preferred
         .map(|entries| {
-            client::compile_argo_clients_with_entries(source_root, config, secrets, entries)
+            client::compile_argo_clients_with_entries(config, secrets, entries, templates)
         })
         .transpose()?;
     Ok(CompiledDeployment {

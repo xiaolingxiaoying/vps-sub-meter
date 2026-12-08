@@ -84,6 +84,10 @@ pub enum ConfigCmd {
         if_revision: Option<String>,
         #[arg(long, requires = "if_revision", value_name = "FILE")]
         argo_ips_from: Option<std::path::PathBuf>,
+        #[arg(long, value_name = "FILE")]
+        argo_token_from: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// 校验并更新当前域名的外部证书
     RefreshExternal {
@@ -247,11 +251,11 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
             print_json(&config.node_views())
         }
         ConfigCmd::Prepare(args) => {
-            let base_revision = store::config_revision(root).map_err(|e| e.to_string())?;
-            let (mut config, fresh) = match Config::load(root) {
-                Ok(config) => (config, false),
+            let (mut config, base_revision, fresh) = match Config::load_with_revision(root) {
+                Ok((config, revision)) => (config, revision, false),
                 Err(ConfigError::Missing(_)) => (
                     Config::load_defaults(root).map_err(|e| e.to_string())?,
+                    String::new(),
                     true,
                 ),
                 Err(error) => return Err(error.to_string()),
@@ -357,19 +361,35 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
         ConfigCmd::Apply {
             if_revision,
             argo_ips_from,
+            argo_token_from,
+            json,
         } => {
             let config = read_candidate_config()?;
-            let report = if let Some(path) = argo_ips_from {
-                let revision = if_revision
-                    .as_deref()
-                    .ok_or("--argo-ips-from 需要 --if-revision")?;
-                let contents = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-                apply::apply_candidate_with_argo_ips(root, config, revision, &contents)
-            } else {
-                apply::apply_candidate_at_revision(root, config, if_revision.as_deref())
+            let ips = argo_ips_from
+                .map(std::fs::read_to_string)
+                .transpose()
+                .map_err(|error| error.to_string())?;
+            let token = read_argo_token(argo_token_from.as_deref())?;
+            let report = apply::apply_inputs(
+                root,
+                Some(config),
+                if_revision.as_deref(),
+                ips.as_deref(),
+                token.as_deref(),
+            )
+            .map_err(|error| error.to_string())?;
+            if json {
+                return print_json(&report);
             }
-            .map_err(|e| e.to_string())?;
-            println!("已应用并发布批次 {}", report.generation_id);
+            println!(
+                "已应用，{}批次 {}",
+                if report.generation_changed {
+                    "发布"
+                } else {
+                    "保留"
+                },
+                report.generation_id
+            );
             print_apply_warnings(&report);
             Ok(())
         }
@@ -382,6 +402,21 @@ pub fn config(root: &Path, command: ConfigCmd) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+pub fn read_argo_token(path: Option<&Path>) -> Result<Option<String>, String> {
+    use std::io::Read;
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let mut token = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(4098).read_to_string(&mut token))
+        .map_err(|_| "无法读取 Tunnel Token")?;
+    if token.len() > 4097 {
+        return Err("Tunnel Token 过长".into());
+    }
+    Ok(Some(token))
 }
 
 pub fn print_apply_warnings(report: &apply::ApplyReport) {
@@ -536,22 +571,25 @@ fn token_mutate(root: &Path, command: TokenCmd) -> Result<(), String> {
 }
 
 pub fn sub(root: &Path, args: SubArgs) -> Result<(), String> {
-    let config = Config::load(root).map_err(|e| e.to_string())?;
+    let config = match store::applied_config(root).map_err(|error| error.to_string())? {
+        Some(config) => config,
+        None => Config::load(root).map_err(|error| error.to_string())?,
+    };
     let secrets = Secrets::load_or_default(root).map_err(|e| e.to_string())?;
     let generation = store::current_generation(root).ok().flatten();
     let token = match args.token_name {
         Some(name) => &secrets.tokens[token_index(&secrets.tokens, &name)?].token,
         None => secrets.primary_token().ok_or("尚未生成订阅凭据")?,
     };
-    let direct_base = config.subscription_base_url(token);
+    let legacy = store::PublishedSubscription::from_config(&config);
+    let subscription = generation
+        .as_ref()
+        .and_then(|generation| generation.subscription.as_ref())
+        .unwrap_or(&legacy);
+    let direct_base = subscription.direct.url(token);
     if args.json {
-        let argo = config.argo.enabled.then(|| {
-            subscription_links(
-                &config.argo_subscription_base_url(token),
-                &config,
-                generation.as_ref(),
-                true,
-            )
+        let argo = subscription.argo.as_ref().map(|profile| {
+            subscription_links(&profile.url(token), &config, generation.as_ref(), true)
         });
         return print_json(&json!({
             "direct": subscription_links(&direct_base, &config, generation.as_ref(), false),
@@ -560,15 +598,10 @@ pub fn sub(root: &Path, args: SubArgs) -> Result<(), String> {
     }
 
     let (base, profile_name) = if args.argo {
-        if !config.argo.enabled {
-            return Err("Argo 隧道订阅尚未启用".into());
-        }
-        (
-            config.argo_subscription_base_url(token),
-            &config.argo.profile_name,
-        )
+        let profile = subscription.argo.as_ref().ok_or("Argo 隧道订阅尚未启用")?;
+        (profile.url(token), &profile.title)
     } else {
-        (direct_base, &config.profile_name)
+        (direct_base, &subscription.direct.title)
     };
     if !args.argo && config.is_ip_mode() {
         eprintln!("提示：此订阅仅限本机，可通过 SSH 转发访问。远程订阅可使用 Argo 或域名 HTTPS。");

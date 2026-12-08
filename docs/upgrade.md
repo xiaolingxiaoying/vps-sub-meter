@@ -17,7 +17,7 @@
 3. **订阅凭据迁移**。Gen 1 会生成新令牌，更新后从 `vsm sub` 获取订阅。Gen 2 仅导入活跃令牌，带 `revoked_at` 的已吊销设备凭据会被剔除。已经从 Gen 1 升级且仍在使用旧链接的部署，可以通过 `vsm token rotate` 轮换默认令牌。
 4. **内核预检与事务回滚**：最终 `vsm apply` 通过 `xray run -test -c` 与 `sing-box check -c` 后才写入并重启数据面服务。
 
-升级脚本在替换项目文件前保存回滚快照。安装、迁移、配置应用或后续隧道设置失败时，会尝试恢复旧二进制、配置、密钥、订阅批次和相关服务状态。若回滚未完成，终端会显示恢复快照的路径。系统依赖包、系统账号和外部签发的证书可能保留。
+升级脚本使用与配置、Token 和流量写入相同的操作锁。它在替换项目文件前保存回滚快照，并在失败时恢复旧二进制、配置、密钥、订阅批次及相关服务。进程被中止或主机重启后，可运行 `upgrade.sh --recover` 从磁盘快照恢复。系统依赖包、系统账号和外部签发的证书可能保留。
 
 ## 三、常用参数示例
 
@@ -31,7 +31,7 @@ sudo bash ./upgrade.sh
 # 3. 无预编译 Release 时直接从指定分支源码构建升级
 curl -fsSL https://raw.githubusercontent.com/xiaolingxiaoying/vps-sub-meter/dev/scripts/upgrade.sh | sudo bash -s -- --from-source --branch dev
 
-# 4. 连带用仓库最新模板覆盖自定义模板（如需要同步更新 mihomo.yaml）
+# 4. 清除自定义覆盖并切回发行默认模板
 sudo bash /usr/local/lib/vps-sub-meter/upgrade.sh --force-templates
 ```
 

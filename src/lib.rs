@@ -1,5 +1,6 @@
 pub mod apply;
 pub mod config;
+mod host_ops;
 pub mod host_state;
 pub mod plan;
 pub mod qr;

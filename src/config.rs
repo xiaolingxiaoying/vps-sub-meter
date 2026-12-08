@@ -15,6 +15,7 @@ pub const VAR_DIR: &str = "var/lib/vps-sub-meter";
 pub const LIB_DIR: &str = "usr/local/lib/vps-sub-meter";
 pub const CONFIG_REL: &str = "etc/vps-sub-meter/config.toml";
 pub const DEFAULT_CONFIG_REL: &str = "etc/vps-sub-meter/templates/default-config.toml";
+const BUNDLED_DEFAULT_CONFIG: &str = include_str!("../templates/default-config.toml");
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -613,7 +614,9 @@ impl Config {
                 });
             }
         }
-        if let Some(extra) = self.server.extra_https_port {
+        if !self.is_ip_mode()
+            && let Some(extra) = self.server.extra_https_port
+        {
             out.push(ListenerSpec {
                 transport: Transport::Tcp,
                 bind: "0.0.0.0".into(),
@@ -961,8 +964,13 @@ impl Config {
 }
 
 fn read_defaults(path: &Path) -> Result<toml::Table, ConfigError> {
-    let text = store::read_to_string_no_follow(path)
-        .map_err(|e| ConfigError::Defaults(path.to_path_buf(), e.to_string()))?;
+    let text = match store::read_to_string_no_follow(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            BUNDLED_DEFAULT_CONFIG.to_owned()
+        }
+        Err(error) => return Err(ConfigError::Defaults(path.to_path_buf(), error.to_string())),
+    };
     toml::from_str(&text).map_err(|e| ConfigError::Defaults(path.to_path_buf(), e.to_string()))
 }
 

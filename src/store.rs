@@ -9,6 +9,8 @@ use std::path::Path;
 use crate::config::VAR_DIR;
 
 pub const CURRENT_REL: &str = "var/lib/vps-sub-meter/current.json";
+pub const APPLIED_CONFIG_REL: &str = "var/lib/vps-sub-meter/applied-config.json";
+pub const DEPLOYMENT_JOURNAL_REL: &str = "var/lib/vps-sub-meter/.apply-rollback.json";
 pub const SERVE_AUTH_REL: &str = "var/lib/vps-sub-meter/serve-auth.json";
 pub const CERT_RENEW_STATUS_REL: &str = "var/lib/vps-sub-meter/cert-renew-status.json";
 pub const XRAY_CONFIG_REL: &str = "etc/vps-sub-meter/xray/config.json";
@@ -46,6 +48,41 @@ pub struct GenerationMeta {
     pub argo_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<PublishedSubscription>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PublishedSubscription {
+    pub direct: PublishedProfile,
+    pub argo: Option<PublishedProfile>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PublishedProfile {
+    pub title: String,
+    pub url_prefix: String,
+}
+
+impl PublishedSubscription {
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        Self {
+            direct: PublishedProfile {
+                title: config.profile_name.clone(),
+                url_prefix: config.subscription_base_url(""),
+            },
+            argo: config.argo.enabled.then(|| PublishedProfile {
+                title: config.argo.profile_name.clone(),
+                url_prefix: config.argo_subscription_base_url(""),
+            }),
+        }
+    }
+}
+
+impl PublishedProfile {
+    pub fn url(&self, token: &str) -> String {
+        format!("{}{token}", self.url_prefix)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -104,6 +141,16 @@ pub fn read_to_string_no_follow(path: &Path) -> io::Result<String> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "非 UTF-8 文件"))
 }
 
+pub fn applied_config(root: &Path) -> io::Result<Option<crate::config::Config>> {
+    match read_no_follow(&root.join(APPLIED_CONFIG_REL)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     write_atomic_inner(path, contents, mode, false)
 }
@@ -160,9 +207,69 @@ fn write_atomic_inner(
 }
 
 pub fn lock_exclusive(dir: &Path) -> io::Result<File> {
+    let file = lock_deployment(dir)?;
+    match fs::symlink_metadata(dir.join(".apply-rollback.json")) {
+        Ok(_) => Err(io::Error::other("存在未恢复的部署事务，请运行 vsm recover")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(file),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn lock_deployment(dir: &Path) -> io::Result<File> {
     let file = open_lock(dir)?;
+    #[cfg(unix)]
+    if let Some(fd) = std::env::var_os("VSM_OPERATION_LOCK_FD") {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::fs::MetadataExt;
+
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "无效的继承操作锁");
+        let fd = fd
+            .to_str()
+            .and_then(|value| value.parse::<i32>().ok())
+            .ok_or_else(invalid)?;
+        let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if duplicate < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let inherited = unsafe { File::from_raw_fd(duplicate) };
+        let expected = file.metadata()?;
+        let actual = inherited.metadata()?;
+        if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
+            return Err(invalid());
+        }
+        fs2::FileExt::try_lock_exclusive(&inherited)?;
+        return Ok(inherited);
+    }
     fs2::FileExt::lock_exclusive(&file)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current = fs::symlink_metadata(dir.join(".operation.lock"))?;
+        let locked = file.metadata()?;
+        if (current.dev(), current.ino()) != (locked.dev(), locked.ino()) {
+            return Err(io::Error::other("操作锁在等待期间被替换"));
+        }
+    }
+    match fs::symlink_metadata(dir.join(".upgrade-rollback")) {
+        Ok(_) => {
+            return Err(io::Error::other(
+                "存在未完成的程序升级，请先运行 upgrade.sh --recover",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     Ok(file)
+}
+
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 pub fn ensure_dir_mode(path: &Path, mode: u32) -> io::Result<()> {

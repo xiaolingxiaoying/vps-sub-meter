@@ -13,6 +13,21 @@ blue()  { echo -e "\033[36m\033[01m$*\033[0m"; }
 
 LOCAL_DIR=""
 FORCE_TEMPLATES=0
+RUNTIME_SCRIPTS=(ly.sh cores.sh cert.sh net.sh argo.sh migrate-sbctl.sh migrate_legacy.py upgrade.sh uninstall.sh operation-lock.sh)
+DEFAULT_TEMPLATES=(default-config.toml mihomo.yaml sing-box.json)
+
+check_payload() {
+  local src=$1 f
+  local -a files=(vps-sub-meter)
+  for f in "${RUNTIME_SCRIPTS[@]}"; do files+=("scripts/$f"); done
+  for f in "${DEFAULT_TEMPLATES[@]}"; do files+=("templates/$f"); done
+  for f in "${files[@]}"; do
+    if [[ ! -s "$src/$f" || -L "$src/$f" || ! -f "$src/$f" ]]; then
+      printf '安装包缺少有效的 %s，已中止安装。\n' "$f" >&2
+      return 2
+    fi
+  done
+}
 ROOT="/"
 PASS_ARGS=()
 while [[ $# -gt 0 ]]; do
@@ -23,6 +38,8 @@ while [[ $# -gt 0 ]]; do
     *) PASS_ARGS+=("$1"); shift ;;
   esac
 done
+
+if [[ -n "$LOCAL_DIR" ]]; then check_payload "$LOCAL_DIR"; fi
 
 prefix=${ROOT%/}
 if [[ "$ROOT" == "/" ]]; then
@@ -42,7 +59,7 @@ if [[ "$ROOT" == "/" ]]; then
   esac
   apt-get update -qq
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ca-certificates curl jq openssl socat tar unzip nftables >/dev/null
+    ca-certificates curl jq openssl socat tar unzip nftables iproute2 >/dev/null
 fi
 
 HOST_STATE="${prefix}/var/lib/vps-sub-meter/host-state.json"
@@ -80,7 +97,7 @@ prepare_state_directory() {
       fi
     fi
   done
-  for path in "$HOST_STATE" "$STATE_DIR"/{current,serve-auth,cert-renew-status,migration-state}.json; do
+  for path in "$HOST_STATE" "$STATE_DIR"/{current,applied-config,serve-auth,cert-renew-status,migration-state}.json; do
     if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then
       echo "拒绝使用不安全的状态文件：$path" >&2
       return 2
@@ -261,15 +278,11 @@ ensure_accounts_and_dirs() {
 }
 
 install_from_dir() {
-  local src=$1
-  if [[ ! -f "$src/scripts/ly.sh" ]]; then
-    red "安装包缺少 scripts/ly.sh，已中止安装。" >&2
-    exit 2
-  fi
-  install -m 0755 "$src/scripts/ly.sh" "${prefix}/usr/local/lib/vps-sub-meter/.ly.sh.new"
-  mv -fT "${prefix}/usr/local/lib/vps-sub-meter/.ly.sh.new" "${prefix}/usr/local/lib/vps-sub-meter/ly.sh"
-  install -m 0755 "$src/vps-sub-meter" "${prefix}/usr/local/bin/.vps-sub-meter.new"
-  mv -f "${prefix}/usr/local/bin/.vps-sub-meter.new" "${prefix}/usr/local/bin/vps-sub-meter"
+  local src=$1 lib="${prefix}/usr/local/lib/vps-sub-meter" t s override
+  for s in "${RUNTIME_SCRIPTS[@]}"; do
+    install -m 0755 "$src/scripts/$s" "$lib/.$s.new"
+    mv -fT "$lib/.$s.new" "$lib/$s"
+  done
   if [[ "$ROOT" == "/" ]]; then
     cat >"${prefix}/usr/local/bin/.vsm.new" <<'EOF'
 #!/usr/bin/env bash
@@ -295,26 +308,25 @@ EOF
     ln -sfn "${prefix}/usr/local/lib/vps-sub-meter/ly.sh" "${prefix}/usr/local/bin/ly"
   fi
 
-  for s in cores.sh cert.sh net.sh argo.sh migrate-sbctl.sh migrate_legacy.py upgrade.sh uninstall.sh; do
-    if [[ -f "$src/scripts/$s" ]]; then
-      install -m 0755 "$src/scripts/$s" "${prefix}/usr/local/lib/vps-sub-meter/$s"
-    fi
-  done
-
-  for t in default-config.toml mihomo.yaml sing-box.json; do
-    if [[ -f "$src/templates/$t" ]]; then
-      if [[ "$FORCE_TEMPLATES" -eq 1 || ! -f "${prefix}/etc/vps-sub-meter/templates/$t" ]]; then
-        if [[ "$ROOT" == "/" ]]; then
-          install -m 0640 -o root -g vps-sub-meter "$src/templates/$t" "${prefix}/etc/vps-sub-meter/templates/$t"
-        else
-          install -m 0640 "$src/templates/$t" "${prefix}/etc/vps-sub-meter/templates/$t"
-        fi
+  mkdir -p "$lib/defaults"
+  for t in "${DEFAULT_TEMPLATES[@]}"; do
+    override="${prefix}/etc/vps-sub-meter/templates/$t"
+    if [[ -e "$override" || -L "$override" ]]; then
+      if ((FORCE_TEMPLATES)) || { [[ ! -L "$override" ]] && { cmp -s "$override" "$src/templates/$t" || cmp -s "$override" "$lib/defaults/$t"; }; }; then
+        rm -f -- "$override"
       fi
     fi
+    install -m 0644 "$src/templates/$t" "$lib/defaults/$t"
   done
+  install -m 0755 "$src/vps-sub-meter" "${prefix}/usr/local/bin/.vps-sub-meter.new"
+  mv -fT "${prefix}/usr/local/bin/.vps-sub-meter.new" "${prefix}/usr/local/bin/vps-sub-meter"
 }
 
 if [[ -n "$LOCAL_DIR" ]]; then
+  if [[ "$ROOT" == / ]]; then
+    . "$LOCAL_DIR/scripts/operation-lock.sh"
+    vsm_lock_operation "$ROOT"
+  fi
   ensure_accounts_and_dirs
   install_from_dir "$LOCAL_DIR"
   green "vps-sub-meter 本地安装完成（快捷命令: vsm / ly）"
@@ -368,6 +380,11 @@ if [[ -n "$bundle_url" && -n "$bundle_sha" ]]; then
   tar -xzf "$work_dir/bundle.tar.gz" -C "$work_dir"
 fi
 
+check_payload "$work_dir"
+if [[ "$ROOT" == / ]]; then
+  . "$work_dir/scripts/operation-lock.sh"
+  vsm_lock_operation "$ROOT"
+fi
 ensure_accounts_and_dirs
 install_from_dir "$work_dir"
 green "vps-sub-meter 已安装（快捷命令: vsm / ly）"

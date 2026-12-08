@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket};
 use std::path::Path;
 
-use crate::apply::{self, collect_firewall_ports};
-use crate::config::{Config, ConfigError, Transport};
+use crate::apply::{self, ApplyError, collect_firewall_ports};
+use crate::config::{Config, Transport};
 use crate::render;
 use crate::secrets::Secrets;
 use crate::store::{self, SINGBOX_CONFIG_REL, XRAY_CONFIG_REL};
@@ -58,6 +58,7 @@ pub struct PlannedService {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeploymentPlan {
+    pub schema: u32,
     pub mode: String,
     pub tls_sni: String,
     pub cert_source: String,
@@ -77,14 +78,10 @@ pub fn build_plan(
     target_root: &Path,
     config: &Config,
     probe_ports: bool,
-) -> Result<DeploymentPlan, ConfigError> {
+) -> Result<DeploymentPlan, ApplyError> {
     config.validate()?;
-    let base_revision = store::config_revision(source_root).unwrap_or_default();
-    let existing_cfg = Config::load(source_root).ok();
-    let existing_listeners = existing_cfg
-        .as_ref()
-        .and_then(|c| c.enabled_listeners().ok())
-        .unwrap_or_default();
+    let base_revision = store::config_revision(source_root)?;
+    let existing_cfg = store::applied_config(source_root)?;
 
     let mode = if config.is_ip_mode() {
         "ip"
@@ -150,21 +147,19 @@ pub fn build_plan(
     let listeners = specs
         .into_iter()
         .map(|l| {
-            let probe_status = if !probe_ports || l.end_port.is_some() {
-                PortProbeStatus::NotProbed
-            } else {
-                let is_owned_existing = existing_listeners.iter().any(|old| {
-                    old.end_port.is_none() && old.transport == l.transport && old.port == l.port
-                });
-                let bind_ok = probe_bind(&l.bind, l.port, l.transport);
-                if bind_ok {
-                    PortProbeStatus::Free
-                } else if is_owned_existing {
-                    PortProbeStatus::OwnedByProject
+            let probe_status =
+                if !probe_ports || target_root != Path::new("/") || l.end_port.is_some() {
+                    PortProbeStatus::NotProbed
                 } else {
-                    PortProbeStatus::OccupiedExternal
-                }
-            };
+                    let bind_ok = probe_bind(&l.bind, l.port, l.transport);
+                    if bind_ok {
+                        PortProbeStatus::Free
+                    } else if crate::host_ops::project_owns_listener(&l) {
+                        PortProbeStatus::OwnedByProject
+                    } else {
+                        PortProbeStatus::OccupiedExternal
+                    }
+                };
             PlannedListener {
                 transport: l.transport,
                 bind: l.bind,
@@ -179,7 +174,7 @@ pub fn build_plan(
         .collect();
 
     let artifacts =
-        compute_planned_artifacts(source_root, target_root, config, existing_cfg.as_ref());
+        compute_planned_artifacts(source_root, target_root, config, existing_cfg.as_ref())?;
 
     let mut services = Vec::new();
     let vsm_action = if existing_cfg.is_none() {
@@ -262,6 +257,22 @@ pub fn build_plan(
         }
         .into(),
     });
+    let managed_argo = source_root
+        .join("etc/cloudflared/vps-sub-meter-argo.token")
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0);
+    let (argo_action, argo_reason) = if !argo_enabled {
+        ("stop_disable", "停用本机托管连接器")
+    } else if managed_argo {
+        ("reconcile", "校验托管连接器、回源规则与连接状态")
+    } else {
+        ("external", "使用外部连接器；提交 Tunnel Token 后由项目托管")
+    };
+    services.push(PlannedService {
+        unit: "vps-sub-meter-argo.service".into(),
+        action: argo_action.into(),
+        reason: argo_reason.into(),
+    });
 
     let mut expected_resident_processes = vec!["vps-sub-meter".to_owned()];
     if xray_enabled {
@@ -275,6 +286,7 @@ pub fn build_plan(
     }
 
     Ok(DeploymentPlan {
+        schema: 1,
         mode: mode.into(),
         tls_sni: config.tls_sni().into(),
         cert_source: cert_source.into(),
@@ -303,15 +315,28 @@ fn compute_planned_artifacts(
     target_root: &Path,
     config: &Config,
     existing_cfg: Option<&Config>,
-) -> Vec<PlannedArtifact> {
+) -> Result<Vec<PlannedArtifact>, ApplyError> {
     let mut artifacts = Vec::new();
-    let secrets = Secrets::load_or_default(source_root).unwrap_or_default();
+    let secrets = Secrets::load_or_default(source_root)?;
     let certs = render::cert_paths_for_target(target_root, config);
+    let compiled = match render::compile_all_for_target(source_root, target_root, config, &secrets)
+    {
+        Ok(compiled) => Some(compiled),
+        Err(render::CompileError::TlsCertificate { ref path, .. })
+            if config.is_ip_mode()
+                && std::fs::symlink_metadata(path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            None
+        }
+        Err(error) => return Err(error.into()),
+    };
 
-    let xray_doc = render::server::compile_xray_server(config, &secrets, &certs)
-        .ok()
-        .flatten();
-    let prev_xray = store::read_to_string_no_follow(&source_root.join(XRAY_CONFIG_REL)).ok();
+    let xray_doc = match &compiled {
+        Some(compiled) => compiled.xray_server.clone(),
+        None => render::server::compile_xray_server(config, &secrets, &certs)?,
+    };
+    let prev_xray = read_existing(source_root, XRAY_CONFIG_REL)?;
     let xray_action = planned_core_config_action(xray_doc.as_deref(), prev_xray.as_deref());
     artifacts.push(PlannedArtifact {
         kind: "xray_config".into(),
@@ -327,10 +352,11 @@ fn compute_planned_artifacts(
         .into(),
     });
 
-    let sb_doc = render::server::compile_singbox_server(config, &secrets, &certs)
-        .ok()
-        .flatten();
-    let prev_sb = store::read_to_string_no_follow(&source_root.join(SINGBOX_CONFIG_REL)).ok();
+    let sb_doc = match &compiled {
+        Some(compiled) => compiled.singbox_server.clone(),
+        None => render::server::compile_singbox_server(config, &secrets, &certs)?,
+    };
+    let prev_sb = read_existing(source_root, SINGBOX_CONFIG_REL)?;
     let sb_action = planned_core_config_action(sb_doc.as_deref(), prev_sb.as_deref());
     artifacts.push(PlannedArtifact {
         kind: "singbox_config".into(),
@@ -346,20 +372,27 @@ fn compute_planned_artifacts(
         .into(),
     });
 
-    let current_meta = store::current_generation(source_root).ok().flatten();
-    let bundle_changed = apply::has_pending_changes(source_root, config, current_meta.as_ref());
+    let current_meta = store::current_generation(source_root)?;
     artifacts.push(PlannedArtifact {
         kind: "client_generation".into(),
         path: target_display(target_root, "var/lib/vps-sub-meter/current.json"),
-        action: if current_meta.is_none() {
-            "create"
-        } else if bundle_changed {
-            "update"
-        } else {
-            "unchanged"
+        action: match (compiled.as_ref(), current_meta.as_ref()) {
+            (None, _) => "preflight",
+            (Some(_), None) => "create",
+            (Some(compiled), Some(meta))
+                if apply::generation_matches(source_root, meta, compiled) =>
+            {
+                "unchanged"
+            }
+            (Some(_), Some(_)) => "update",
         }
         .into(),
-        reason: "客户端多格式订阅批次".into(),
+        reason: if compiled.is_some() {
+            "客户端多格式订阅批次"
+        } else {
+            "待准备 IP 模式证书后生成订阅"
+        }
+        .into(),
     });
 
     let old_hop = existing_cfg.and_then(|c| {
@@ -397,7 +430,15 @@ fn compute_planned_artifacts(
         reason: "Hysteria2 UDP 跳跃端口 nftables 规则".into(),
     });
 
-    artifacts
+    Ok(artifacts)
+}
+
+fn read_existing(root: &Path, relative: &str) -> std::io::Result<Option<String>> {
+    match store::read_to_string_no_follow(&root.join(relative)) {
+        Ok(data) => Ok(Some(data)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn planned_core_config_action(next: Option<&str>, previous: Option<&str>) -> &'static str {

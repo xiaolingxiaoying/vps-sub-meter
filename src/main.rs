@@ -23,10 +23,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(hide = true)]
+    OperationLockVersion,
     /// 启动 HTTPS / ACME / Argo 订阅守护进程
     Serve,
     /// 校验配置与模板、生成新订阅批次并平滑重启变动的服务
-    Apply,
+    Apply {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, value_name = "FILE")]
+        argo_token_from: Option<PathBuf>,
+    },
+    /// 恢复中断的部署并清理回滚记录
+    Recover,
     /// 查看当前运行状态、节点摘要与实时流量
     Status {
         #[arg(long)]
@@ -116,6 +125,22 @@ fn main() -> ExitCode {
 
 fn run(root: &Path, command: Commands) -> Result<(), String> {
     match command {
+        Commands::OperationLockVersion => {
+            println!("1");
+            Ok(())
+        }
+        Commands::Recover => {
+            let restored = apply::recover(root).map_err(|error| error.to_string())?;
+            println!(
+                "{}",
+                if restored {
+                    "已恢复上次提交前的部署"
+                } else {
+                    "当前无待恢复的部署"
+                }
+            );
+            Ok(())
+        }
         Commands::Serve => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -124,10 +149,23 @@ fn run(root: &Path, command: Commands) -> Result<(), String> {
             rt.block_on(serve::run_server(root.to_path_buf()))
                 .map_err(|e| e.to_string())
         }
-        Commands::Apply => {
-            let rep = apply::apply_all(root).map_err(|e| e.to_string())?;
+        Commands::Apply {
+            json,
+            argo_token_from,
+        } => {
+            let token = admin::read_argo_token(argo_token_from.as_deref())?;
+            let rep = apply::apply_inputs(root, None, None, None, token.as_deref())
+                .map_err(|e| e.to_string())?;
+            if json {
+                return admin::print_json(&rep);
+            }
             println!(
-                "已应用并发布批次 {}: 直连 {} 节点, sing-box {} 节点 (xray_restarted={}, singbox_restarted={})",
+                "已应用，{}批次 {}: 直连 {} 节点, sing-box {} 节点 (xray_restarted={}, singbox_restarted={})",
+                if rep.generation_changed {
+                    "发布"
+                } else {
+                    "保留"
+                },
                 rep.generation_id,
                 rep.direct_nodes,
                 rep.singbox_nodes,

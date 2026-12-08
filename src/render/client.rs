@@ -18,24 +18,60 @@ use super::{ClientBundle, CompileError, cert_paths};
 const BUNDLED_MIHOMO_TEMPLATE: &str = include_str!("../../templates/mihomo.yaml");
 const BUNDLED_SINGBOX_TEMPLATE: &str = include_str!("../../templates/sing-box.json");
 
+pub(crate) struct ClientTemplates {
+    mihomo: Result<String, std::io::Error>,
+    singbox: Result<String, std::io::Error>,
+}
+
+impl ClientTemplates {
+    pub(crate) fn load(root: &Path) -> Self {
+        Self {
+            mihomo: read_template(root, "mihomo.yaml", BUNDLED_MIHOMO_TEMPLATE),
+            singbox: read_template(root, "sing-box.json", BUNDLED_SINGBOX_TEMPLATE),
+        }
+    }
+
+    pub(crate) fn fingerprints(&self) -> (Option<String>, Option<String>) {
+        let hash = |text: &Result<String, std::io::Error>| {
+            text.as_ref()
+                .ok()
+                .map(|value| format!("{:x}", Sha256::digest(value.as_bytes())))
+        };
+        (hash(&self.mihomo), hash(&self.singbox))
+    }
+
+    fn mihomo(&self) -> Result<serde_yaml::Value, CompileError> {
+        let text = self
+            .mihomo
+            .as_ref()
+            .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))?;
+        serde_yaml::from_str(text)
+            .map_err(|error| CompileError::Format(format!("mihomo.yaml: {error}")))
+    }
+
+    fn singbox(&self) -> Result<Value, CompileError> {
+        let text = self
+            .singbox
+            .as_ref()
+            .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))?;
+        serde_json::from_str(text)
+            .map_err(|error| CompileError::Format(format!("sing-box.json: {error}")))
+    }
+}
+
+fn read_template(root: &Path, name: &str, bundled: &str) -> Result<String, std::io::Error> {
+    match store::read_to_string_no_follow(&root.join("etc/vps-sub-meter/templates").join(name)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(bundled.to_owned()),
+        result => result,
+    }
+}
+
 pub fn load_mihomo_template(root: &Path) -> Result<serde_yaml::Value, CompileError> {
-    let custom = root.join("etc/vps-sub-meter/templates/mihomo.yaml");
-    let text = match store::read_to_string_no_follow(&custom) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BUNDLED_MIHOMO_TEMPLATE.to_owned(),
-        Err(e) => return Err(e.into()),
-    };
-    serde_yaml::from_str(&text).map_err(|e| CompileError::Format(format!("mihomo.yaml: {e}")))
+    ClientTemplates::load(root).mihomo()
 }
 
 pub fn load_singbox_template(root: &Path) -> Result<Value, CompileError> {
-    let custom = root.join("etc/vps-sub-meter/templates/sing-box.json");
-    let text = match store::read_to_string_no_follow(&custom) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BUNDLED_SINGBOX_TEMPLATE.to_owned(),
-        Err(e) => return Err(e.into()),
-    };
-    serde_json::from_str(&text).map_err(|e| CompileError::Format(format!("sing-box.json: {e}")))
+    ClientTemplates::load(root).singbox()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -176,6 +212,15 @@ pub fn compile_direct_clients(
     root: &Path,
     config: &Config,
     secrets: &Secrets,
+) -> Result<ClientBundle, CompileError> {
+    compile_direct_with_templates(root, config, secrets, &ClientTemplates::load(root))
+}
+
+pub(crate) fn compile_direct_with_templates(
+    root: &Path,
+    config: &Config,
+    secrets: &Secrets,
+    templates: &ClientTemplates,
 ) -> Result<ClientBundle, CompileError> {
     let ip_mode = config.is_ip_mode();
     let nodes = &config.nodes;
@@ -474,11 +519,23 @@ pub fn compile_direct_clients(
         }
     }
 
-    let clash_yaml =
-        render_clash_from_template(root, config, &clash_proxies, &all_names, &tcp_names, None)?;
+    let clash_yaml = render_clash_from_template(
+        templates,
+        config,
+        &clash_proxies,
+        &all_names,
+        &tcp_names,
+        None,
+    )?;
     let sing_box_json = (!singbox_outbounds.is_empty())
         .then(|| {
-            render_singbox_from_template(root, config, &singbox_outbounds, &singbox_names, None)
+            render_singbox_from_template(
+                templates,
+                config,
+                &singbox_outbounds,
+                &singbox_names,
+                None,
+            )
         })
         .transpose()?;
     finalize_bundle(uris, clash_yaml, sing_box_json, all_names, singbox_names)
@@ -490,14 +547,14 @@ pub fn compile_argo_clients(
     secrets: &Secrets,
 ) -> Result<ClientBundle, CompileError> {
     let preferred = load_argo_preferred_entries(root, config);
-    compile_argo_clients_with_entries(root, config, secrets, preferred)
+    compile_argo_clients_with_entries(config, secrets, preferred, &ClientTemplates::load(root))
 }
 
 pub(crate) fn compile_argo_clients_with_entries(
-    root: &Path,
     config: &Config,
     secrets: &Secrets,
     preferred: Vec<ArgoPreferredEntry>,
+    templates: &ClientTemplates,
 ) -> Result<ClientBundle, CompileError> {
     let tunnel = config.argo.tunnel_domain.trim();
     let sub_domain = config.argo.sub_domain.trim();
@@ -564,11 +621,23 @@ pub(crate) fn compile_argo_clients_with_entries(
     }
 
     let argo_domains = Some((tunnel, sub_domain));
-    let clash_yaml =
-        render_clash_from_template(root, config, &clash_proxies, &all_names, &[], argo_domains)?;
+    let clash_yaml = render_clash_from_template(
+        templates,
+        config,
+        &clash_proxies,
+        &all_names,
+        &[],
+        argo_domains,
+    )?;
     let sing_box_json = (!singbox_outbounds.is_empty())
         .then(|| {
-            render_singbox_from_template(root, config, &singbox_outbounds, &all_names, argo_domains)
+            render_singbox_from_template(
+                templates,
+                config,
+                &singbox_outbounds,
+                &all_names,
+                argo_domains,
+            )
         })
         .transpose()?;
     finalize_bundle(
@@ -701,14 +770,14 @@ fn dedup_argo_domains<'a>(tunnel: &'a str, sub: &'a str) -> Vec<&'a str> {
 }
 
 fn render_clash_from_template(
-    root: &Path,
+    templates: &ClientTemplates,
     config: &Config,
     proxies: &[Value],
     all_names: &[String],
     tcp_names: &[String],
     argo_domains: Option<(&str, &str)>,
 ) -> Result<String, CompileError> {
-    let mut doc = load_mihomo_template(root)?;
+    let mut doc = templates.mihomo()?;
     let map = doc
         .as_mapping_mut()
         .ok_or_else(|| CompileError::Format("mihomo.yaml 必须是 mapping".into()))?;
@@ -814,13 +883,13 @@ fn render_clash_from_template(
 }
 
 fn render_singbox_from_template(
-    root: &Path,
+    templates: &ClientTemplates,
     config: &Config,
     node_outbounds: &[Value],
     node_tags: &[String],
     argo_domains: Option<(&str, &str)>,
 ) -> Result<String, CompileError> {
-    let mut doc = load_singbox_template(root)?;
+    let mut doc = templates.singbox()?;
     let (auto_tag, tolerance) = if argo_domains.is_some() {
         ("Argo优选", 100)
     } else {

@@ -50,6 +50,10 @@ done
 
 prefix="${VSM_ROOT%/}"
 [[ "$VSM_ROOT" == "/" ]] && prefix=""
+if [[ "$VSM_ROOT" == / ]]; then
+  . "$(dirname -- "${BASH_SOURCE[0]}")/operation-lock.sh"
+  vsm_lock_operation "$VSM_ROOT"
+fi
 
 MANAGED_BIN_DIR="${prefix}/usr/local/lib/vps-sub-meter/bin"
 MANAGED_XRAY_ASSET_DIR="${prefix}/usr/local/lib/vps-sub-meter/share/xray"

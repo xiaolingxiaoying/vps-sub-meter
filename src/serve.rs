@@ -10,6 +10,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls_pemfile::{certs, private_key};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::BufReader;
@@ -227,6 +228,8 @@ pub struct ServeReady {
     pub started_at: i64,
     pub listeners: Vec<String>,
     pub tls_ready: bool,
+    #[serde(default)]
+    pub tls_fingerprint: Option<String>,
 }
 
 pub struct BoundServer {
@@ -234,7 +237,7 @@ pub struct BoundServer {
     config: Config,
     bound_addrs: Vec<String>,
     listeners: BoundListeners,
-    tls_ready: bool,
+    tls_fingerprint: Option<String>,
     tls_rx: Option<watch::Receiver<Option<Arc<rustls::ServerConfig>>>>,
     tls_tx: Option<watch::Sender<Option<Arc<rustls::ServerConfig>>>>,
 }
@@ -251,7 +254,10 @@ enum BoundListeners {
 pub async fn bind_server(
     root: PathBuf,
 ) -> Result<BoundServer, Box<dyn std::error::Error + Send + Sync>> {
-    let config = Config::load(&root)?;
+    let config = match store::applied_config(&root)? {
+        Some(config) => config,
+        None => Config::load(&root)?,
+    };
     let mut bound_addrs = Vec::new();
     if config.is_ip_mode() {
         let addr: SocketAddr = ([127, 0, 0, 1], config.server.http_fallback_port).into();
@@ -262,7 +268,7 @@ pub async fn bind_server(
             config,
             bound_addrs,
             listeners: BoundListeners::Ip(listener),
-            tls_ready: false,
+            tls_fingerprint: None,
             tls_rx: None,
             tls_tx: None,
         });
@@ -295,15 +301,14 @@ pub async fn bind_server(
     };
 
     let cert = crate::render::cert_paths(&root, &config);
-    let initial_tls = match load_rustls_config(Path::new(&cert.fullchain), Path::new(&cert.privkey))
-    {
-        Ok(tls) => Some(Arc::new(tls)),
-        Err(error) if config.is_external_cert() => {
-            return Err(format!("无法加载外部证书: {error}").into());
-        }
-        Err(_) => None,
-    };
-    let tls_ready = initial_tls.is_some();
+    let (initial_tls, tls_fingerprint) =
+        match load_rustls_material(Path::new(&cert.fullchain), Path::new(&cert.privkey)) {
+            Ok((tls, fingerprint)) => (Some(Arc::new(tls)), Some(fingerprint)),
+            Err(error) if config.is_external_cert() => {
+                return Err(format!("无法加载外部证书: {error}").into());
+            }
+            Err(_) => (None, None),
+        };
     let (tls_tx, tls_rx) = watch::channel(initial_tls);
 
     Ok(BoundServer {
@@ -315,7 +320,7 @@ pub async fn bind_server(
             primary: primary_listener,
             extra: extra_listener,
         },
-        tls_ready,
+        tls_fingerprint,
         tls_rx: Some(tls_rx),
         tls_tx: Some(tls_tx),
     })
@@ -356,6 +361,14 @@ async fn run_bound_server(
         )));
     }
 
+    let ready_doc = ServeReady {
+        pid: std::process::id(),
+        started_at: chrono::Utc::now().timestamp(),
+        listeners: bound.bound_addrs,
+        tls_ready: bound.tls_fingerprint.is_some(),
+        tls_fingerprint: bound.tls_fingerprint,
+    };
+
     match bound.listeners {
         BoundListeners::Ip(listener) => {
             eprintln!(
@@ -394,11 +407,15 @@ async fn run_bound_server(
             let tls_tx = bound.tls_tx.take().expect("tls_tx initialized");
             let cert = crate::render::cert_paths(&root, &config);
             let tls_sni = config.tls_sni().to_owned();
+            let ready = ready_doc.clone();
+            let ready_file = root.join(SERVE_READY_REL);
             tokio::spawn(async move {
                 watch_tls_material(
                     cert,
                     tls_sni,
                     tls_tx,
+                    ready,
+                    ready_file,
                     #[cfg(unix)]
                     tls_reload,
                 )
@@ -439,15 +456,7 @@ async fn run_bound_server(
     }
 
     // All required listeners are now bound and accepting; record readiness and notify systemd.
-    let ready_doc = ServeReady {
-        pid: std::process::id(),
-        started_at: chrono::Utc::now().timestamp(),
-        listeners: bound.bound_addrs,
-        tls_ready: bound.tls_ready,
-    };
-    if let Ok(bytes) = serde_json::to_vec_pretty(&ready_doc) {
-        let _ = store::write_atomic(&root.join(SERVE_READY_REL), &bytes, 0o640);
-    }
+    write_ready(&root.join(SERVE_READY_REL), &ready_doc);
     notify_systemd_ready();
 
     // Offload initial + periodic traffic checkpoints to a blocking task so the listener startup
@@ -681,6 +690,8 @@ async fn watch_tls_material(
     cert: crate::render::CertPaths,
     sni: String,
     tx: watch::Sender<Option<Arc<rustls::ServerConfig>>>,
+    mut ready: ServeReady,
+    ready_file: PathBuf,
     #[cfg(unix)] mut reload: tokio::signal::unix::Signal,
 ) {
     let cert_path = Path::new(&cert.fullchain);
@@ -698,10 +709,15 @@ async fn watch_tls_material(
         if let (Some((cm, cl)), Some((km, kl))) = stamp {
             let cur = (cm, cl, km, kl);
             if last_stamp != Some(cur)
-                && let Ok(cfg) = load_rustls_config(cert_path, key_path)
+                && let Ok((cfg, fingerprint)) = load_rustls_material(cert_path, key_path)
             {
                 tx.send_replace(Some(Arc::new(cfg)));
                 last_stamp = Some(cur);
+                if ready.tls_fingerprint.as_ref() != Some(&fingerprint) {
+                    ready.tls_ready = true;
+                    ready.tls_fingerprint = Some(fingerprint);
+                    write_ready(&ready_file, &ready);
+                }
                 eprintln!("TLS certificate loaded/reloaded for {sni}");
             }
         }
@@ -716,18 +732,47 @@ async fn watch_tls_material(
     }
 }
 
+fn write_ready(path: &Path, ready: &ServeReady) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(ready) {
+        let _ = store::write_atomic(path, &bytes, 0o640);
+    }
+}
+
 pub(crate) fn load_rustls_config(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<rustls::ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
+    load_rustls_material(cert_path, key_path).map(|(config, _)| config)
+}
+
+type TlsResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn load_rustls_material(
+    cert_path: &Path,
+    key_path: &Path,
+) -> TlsResult<(rustls::ServerConfig, String)> {
     let cert_chain =
         certs(&mut BufReader::new(File::open(cert_path)?)).collect::<Result<Vec<_>, _>>()?;
+    let fingerprint = fingerprint_chain(&cert_chain);
     let key = private_key(&mut BufReader::new(File::open(key_path)?))?.ok_or("私钥文件为空")?;
     let mut cfg = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(cert_chain, key)?;
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(cfg)
+    Ok((cfg, fingerprint))
+}
+
+pub(crate) fn tls_fingerprint(path: &Path) -> std::io::Result<String> {
+    let chain = certs(&mut BufReader::new(File::open(path)?)).collect::<Result<Vec<_>, _>>()?;
+    Ok(fingerprint_chain(&chain))
+}
+
+fn fingerprint_chain(chain: &[rustls::pki_types::CertificateDer<'_>]) -> String {
+    let mut hash = Sha256::new();
+    for cert in chain {
+        hash.update(cert.as_ref());
+    }
+    format!("{:x}", hash.finalize())
 }
 
 fn http1_builder() -> hyper::server::conn::http1::Builder {
@@ -931,10 +976,16 @@ fn route_request(
     let tail = parts[2..].join("/");
     let tail = tail.trim_end_matches('/');
 
-    let Some(config) = state
+    let config = state
         .config_cache
         .get_or_load(&Config::path(&state.root), || Config::load(&state.root))
-    else {
+        .or_else(|| {
+            store::applied_config(&state.root)
+                .ok()
+                .flatten()
+                .map(Arc::new)
+        });
+    let Some(config) = config else {
         return plain_status(StatusCode::SERVICE_UNAVAILABLE, b"Service Unavailable\n");
     };
     // Token rotation can replace this file with an equal-length version whose
@@ -952,13 +1003,28 @@ fn route_request(
     };
 
     let is_argo = state.kind == ListenerKind::ArgoLoopback;
-    if is_argo && (!config.argo.enabled || gen_meta.argo_files.is_empty()) {
+    if is_argo
+        && (gen_meta.argo_files.is_empty()
+            || gen_meta
+                .subscription
+                .as_ref()
+                .is_some_and(|subscription| subscription.argo.is_none()))
+    {
         return plain_status(StatusCode::NOT_FOUND, b"Argo Not Enabled\n");
     }
 
     let snap = traffic::snapshot(&state.root, &config).ok();
     let userinfo = snap.as_ref().map(|s| s.userinfo_header());
-    let (base_url, profile_title) = if is_argo {
+    let profile = gen_meta.subscription.as_ref().and_then(|subscription| {
+        if is_argo {
+            subscription.argo.as_ref()
+        } else {
+            Some(&subscription.direct)
+        }
+    });
+    let (base_url, profile_title) = if let Some(profile) = profile {
+        (profile.url(token), profile.title.as_str())
+    } else if is_argo {
         (
             config.argo_subscription_base_url(token),
             config.argo.profile_name.as_str(),
@@ -1754,6 +1820,7 @@ mod tests {
             argo_nodes: vec![],
             argo_files: vec![],
             config_fingerprint: None,
+            subscription: None,
         };
         let snap = TrafficSnapshot {
             interface: "eth0".into(),
@@ -1814,6 +1881,7 @@ mod tests {
             argo_nodes,
             argo_files: vec!["clash.yaml".into(), "sing-box.json".into()],
             config_fingerprint: None,
+            subscription: None,
         };
         let snap_over = TrafficSnapshot {
             interface: "eth0".into(),
@@ -2020,7 +2088,7 @@ mod tests {
         let _op_lock = store::lock_exclusive(&root.join(crate::config::VAR_DIR)).unwrap();
 
         // Occupy a local TCP port and configure HTTP fallback to use it
-        let occupied = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let occupied_port = occupied.local_addr().unwrap().port();
         let mut cfg = Config {
             domain: String::new(),

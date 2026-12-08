@@ -2,10 +2,8 @@
 //! reconciliation, readiness verification, differential updates, and automatic rollback.
 
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -13,10 +11,9 @@ use crate::config::{CONFIG_REL, Config, VAR_DIR};
 use crate::host_state;
 use crate::render::{self, ClientBundle, CompiledDeployment};
 use crate::secrets::{Secrets, random_hex};
-use crate::serve::{SERVE_READY_REL, ServeReady};
 use crate::store::{
-    self, CURRENT_REL, GenerationMeta, SERVE_AUTH_REL, SINGBOX_CONFIG_REL, ServeAuth,
-    XRAY_CONFIG_REL,
+    self, APPLIED_CONFIG_REL, CURRENT_REL, GenerationMeta, SERVE_AUTH_REL, SINGBOX_CONFIG_REL,
+    ServeAuth, XRAY_CONFIG_REL,
 };
 
 const UNIT_VSM: &str = include_str!("../templates/systemd/vps-sub-meter.service");
@@ -26,12 +23,24 @@ const UNIT_CERT_RENEW_SERVICE: &str =
     include_str!("../templates/systemd/vps-sub-meter-cert-renew.service");
 const UNIT_CERT_RENEW_TIMER: &str =
     include_str!("../templates/systemd/vps-sub-meter-cert-renew.timer");
+const UNIT_ARGO: &str = include_str!("../templates/systemd/vps-sub-meter-argo.service");
 
 const UNIT_VSM_REL: &str = "etc/systemd/system/vps-sub-meter.service";
 const UNIT_XRAY_REL: &str = "etc/systemd/system/vps-sub-meter-xray.service";
 const UNIT_SINGBOX_REL: &str = "etc/systemd/system/vps-sub-meter-singbox.service";
 const UNIT_CERT_RENEW_SVC_REL: &str = "etc/systemd/system/vps-sub-meter-cert-renew.service";
 const UNIT_CERT_RENEW_TIMER_REL: &str = "etc/systemd/system/vps-sub-meter-cert-renew.timer";
+pub(crate) const ARGO_SERVICE: &str = "vps-sub-meter-argo.service";
+const UNIT_ARGO_REL: &str = "etc/systemd/system/vps-sub-meter-argo.service";
+const ARGO_INGRESS_REL: &str = "etc/cloudflared/vps-sub-meter-argo.yml";
+const ARGO_TOKEN_REL: &str = "etc/cloudflared/vps-sub-meter-argo.token";
+const MANAGED_UNITS: [&str; 5] = [
+    "vps-sub-meter.service",
+    "vps-sub-meter-xray.service",
+    "vps-sub-meter-singbox.service",
+    "vps-sub-meter-cert-renew.timer",
+    ARGO_SERVICE,
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
@@ -47,13 +56,14 @@ pub enum ApplyError {
     KernelCheck(&'static str, String),
     #[error("执行系统操作失败: {0}")]
     System(String),
-    #[error("主配置在编辑期间已修改，请刷新面板后重试")]
+    #[error("主配置在编辑期间已修改，请重新生成预览后重试")]
     StaleConfig,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct ApplyReport {
     pub generation_id: String,
+    pub generation_changed: bool,
     pub direct_nodes: usize,
     pub singbox_nodes: usize,
     pub xray_restarted: bool,
@@ -71,312 +81,14 @@ pub enum FailureStage {
     DuringGenerationPublish,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Hy2RuleSpec {
     pub interface: String,
     pub range: String,
     pub target_port: u16,
 }
 
-pub trait HostOps {
-    fn is_live(&self) -> bool;
-    fn manage_in_sandbox(&self) -> bool {
-        false
-    }
-    fn systemctl(&self, args: &[&str]) -> Result<(), ApplyError>;
-    fn is_active(&self, unit: &str) -> bool;
-    fn is_enabled(&self, unit: &str) -> bool;
-    fn unit_exists(&self, root: &Path, unit: &str) -> bool;
-    fn main_pid(&self, unit: &str) -> Option<u32>;
-    fn serve_binary_is_current(&self, _pid: u32) -> bool {
-        true
-    }
-    fn apply_hy2(&self, spec: &Hy2RuleSpec) -> Result<(), ApplyError>;
-    fn cleanup_hy2(&self) -> Result<(), ApplyError>;
-    fn hy2_rule_matches(&self, expected: Option<&Hy2RuleSpec>) -> bool;
-    fn sync_ufw(&self, specs: &[String]) -> Option<String>;
-    fn refresh_argo(&self, config: &Config) -> Option<String>;
-    fn fix_permissions(&self, gen_dir: &Path);
-    fn sync_external_cert(
-        &self,
-        _sni: &str,
-        _cert_path: &str,
-        _key_path: &str,
-        _cert_base: &Path,
-    ) -> Result<(), ApplyError> {
-        Ok(())
-    }
-    fn verify_serve_ready(
-        &self,
-        root: &Path,
-        config: &Config,
-        old_pid: Option<u32>,
-        restarted: bool,
-    ) -> Result<(), ApplyError>;
-    fn verify_unit_active(&self, unit: &str) -> Result<(), ApplyError>;
-}
-
-pub struct LiveHostOps;
-
-impl HostOps for LiveHostOps {
-    fn is_live(&self) -> bool {
-        true
-    }
-
-    fn systemctl(&self, args: &[&str]) -> Result<(), ApplyError> {
-        let status = Command::new("systemctl").args(args).status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(ApplyError::System(format!(
-                "systemctl {} 失败",
-                args.join(" ")
-            )))
-        }
-    }
-
-    fn is_active(&self, unit: &str) -> bool {
-        Command::new("systemctl")
-            .args(["is-active", "--quiet", unit])
-            .status()
-            .is_ok_and(|s| s.success())
-    }
-
-    fn is_enabled(&self, unit: &str) -> bool {
-        Command::new("systemctl")
-            .args(["is-enabled", "--quiet", unit])
-            .status()
-            .is_ok_and(|s| s.success())
-    }
-
-    fn unit_exists(&self, root: &Path, unit: &str) -> bool {
-        root.join("etc/systemd/system").join(unit).exists()
-    }
-
-    fn main_pid(&self, unit: &str) -> Option<u32> {
-        let out = Command::new("systemctl")
-            .args(["show", "-p", "MainPID", "--value", unit])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|&pid| pid > 0)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn serve_binary_is_current(&self, pid: u32) -> bool {
-        use std::os::unix::fs::MetadataExt;
-
-        match (
-            fs::metadata(format!("/proc/{pid}/exe")),
-            fs::metadata("/usr/local/bin/vps-sub-meter"),
-        ) {
-            (Ok(running), Ok(installed)) => {
-                (running.dev(), running.ino()) == (installed.dev(), installed.ino())
-            }
-            _ => false,
-        }
-    }
-
-    fn apply_hy2(&self, spec: &Hy2RuleSpec) -> Result<(), ApplyError> {
-        let helper = Path::new("/usr/local/lib/vps-sub-meter/net.sh");
-        if !helper.is_file() {
-            return Err(ApplyError::System(
-                "找不到 /usr/local/lib/vps-sub-meter/net.sh".into(),
-            ));
-        }
-        let out = Command::new(helper)
-            .args([
-                "apply-hy2",
-                &spec.interface,
-                &spec.range,
-                &spec.target_port.to_string(),
-            ])
-            .output()?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(ApplyError::System(format!(
-                "Hy2 nftables 规则应用失败: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )))
-        }
-    }
-
-    fn cleanup_hy2(&self) -> Result<(), ApplyError> {
-        let helper = Path::new("/usr/local/lib/vps-sub-meter/net.sh");
-        if !helper.is_file() {
-            return Ok(());
-        }
-        let out = Command::new(helper).arg("cleanup-hy2").output()?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(ApplyError::System(format!(
-                "Hy2 nftables 规则清理失败: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )))
-        }
-    }
-
-    fn hy2_rule_matches(&self, expected: Option<&Hy2RuleSpec>) -> bool {
-        let Ok(out) = Command::new("nft")
-            .args(["list", "table", "inet", "vps_sub_meter_hy2"])
-            .output()
-        else {
-            return expected.is_none();
-        };
-        match expected {
-            None => !out.status.success(),
-            Some(spec) => {
-                if !out.status.success() {
-                    return false;
-                }
-                let text = String::from_utf8_lossy(&out.stdout);
-                text.contains(&spec.interface)
-                    && text.contains(&spec.range)
-                    && text.contains(&spec.target_port.to_string())
-            }
-        }
-    }
-
-    fn sync_ufw(&self, specs: &[String]) -> Option<String> {
-        let helper = Path::new("/usr/local/lib/vps-sub-meter/net.sh");
-        if !helper.is_file() || specs.is_empty() {
-            return None;
-        }
-        match Command::new(helper).arg("sync-ufw").args(specs).output() {
-            Ok(out) if out.status.success() => None,
-            Ok(out) => {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                let msg = if err.is_empty() {
-                    format!("UFW 规则同步退出码: {}", out.status)
-                } else {
-                    format!("UFW 规则同步失败: {err}")
-                };
-                Some(msg)
-            }
-            Err(err) => Some(format!("执行 UFW 同步失败: {err}")),
-        }
-    }
-
-    fn refresh_argo(&self, config: &Config) -> Option<String> {
-        let helper = Path::new("/usr/local/lib/vps-sub-meter/argo.sh");
-        if config.argo.enabled
-            && helper.is_file()
-            && !Command::new(helper)
-                .arg("refresh")
-                .status()
-                .is_ok_and(|status| status.success())
-        {
-            let warning = "Argo 回源规则更新失败，请检查隧道配置与 Cloudflared 服务".to_owned();
-            return Some(warning);
-        }
-        None
-    }
-
-    fn fix_permissions(&self, gen_dir: &Path) {
-        fix_live_permissions(gen_dir);
-    }
-
-    fn sync_external_cert(
-        &self,
-        sni: &str,
-        cert_path: &str,
-        key_path: &str,
-        cert_base: &Path,
-    ) -> Result<(), ApplyError> {
-        let helper = Path::new("/usr/local/lib/vps-sub-meter/cert.sh");
-        if !helper.is_file() {
-            return Err(ApplyError::System(
-                "找不到 /usr/local/lib/vps-sub-meter/cert.sh".into(),
-            ));
-        }
-        let mut command = Command::new(helper);
-        command.arg("import-external").arg("--no-reload");
-        command.env("VSM_ROOT", "/").env("CERT_BASE", cert_base);
-        let out = command.args([sni, cert_path, key_path]).output()?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            Err(ApplyError::System(if err.is_empty() {
-                format!("外部证书导入校验失败（退出码 {}）", out.status)
-            } else {
-                format!("外部证书导入校验失败: {err}")
-            }))
-        }
-    }
-
-    fn verify_serve_ready(
-        &self,
-        root: &Path,
-        config: &Config,
-        old_pid: Option<u32>,
-        restarted: bool,
-    ) -> Result<(), ApplyError> {
-        let deadline = Instant::now() + Duration::from_secs(4);
-        let ready_path = root.join(SERVE_READY_REL);
-        let require_tls = config.is_external_cert()
-            || (config.has_tls_domain()
-                && Path::new(&render::cert_paths(root, config).fullchain).is_file());
-
-        let probe_port = if config.is_ip_mode() {
-            config.server.http_fallback_port
-        } else if config.xray_fronts_443() {
-            config.server.loopback_https_port
-        } else {
-            config.server.https_port
-        };
-
-        loop {
-            let active = self.is_active("vps-sub-meter.service");
-            let current_pid = self.main_pid("vps-sub-meter.service");
-            let pid_fresh = !restarted || old_pid.is_none() || current_pid != old_pid;
-            let ready_ok = store::read_runtime_state(&ready_path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<ServeReady>(&bytes).ok())
-                .is_some_and(|ready| {
-                    let pid_matches = current_pid.is_none_or(|p| p == ready.pid);
-                    let tls_ok = !require_tls || ready.tls_ready;
-                    pid_matches && tls_ok
-                });
-            let tcp_ok = TcpStream::connect_timeout(
-                &SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), probe_port),
-                Duration::from_millis(200),
-            )
-            .is_ok();
-
-            if active && pid_fresh && ready_ok && tcp_ok {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(ApplyError::System(format!(
-                    "vps-sub-meter.service 就绪检查超时（active={active}, ready_ok={ready_ok}, tcp_ok={tcp_ok}）"
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    fn verify_unit_active(&self, unit: &str) -> Result<(), ApplyError> {
-        let deadline = Instant::now() + Duration::from_millis(2500);
-        loop {
-            if self.is_active(unit) {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(ApplyError::System(format!("{unit} 启动后未能保持活跃")));
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-}
+pub use crate::host_ops::{HostOps, LiveHostOps};
 
 pub fn check_kernel_config(binary: &Path, is_xray: bool, json_doc: &str) -> Result<(), ApplyError> {
     check_kernel_config_with_asset(binary, is_xray, json_doc, None)
@@ -443,13 +155,15 @@ pub fn deployment_fingerprint(root: &Path, config: &Config) -> String {
         .argo
         .enabled
         .then(|| render::client::load_argo_preferred_entries(root, config));
-    fingerprint_with_argo_entries(root, config, preferred.as_deref())
+    let templates = render::client::ClientTemplates::load(root);
+    fingerprint_with_argo_entries(root, config, preferred.as_deref(), &templates)
 }
 
 fn fingerprint_with_argo_entries(
     root: &Path,
     config: &Config,
     preferred: Option<&[render::client::ArgoPreferredEntry]>,
+    templates: &render::client::ClientTemplates,
 ) -> String {
     #[derive(serde::Serialize)]
     struct FingerprintInput<'a> {
@@ -479,6 +193,7 @@ fn fingerprint_with_argo_entries(
             )
         })
         .flatten();
+    let (mihomo_template_sha256, singbox_template_sha256) = templates.fingerprints();
     let input = FingerprintInput {
         profile_name: &config.profile_name,
         domain: &config.domain,
@@ -490,12 +205,8 @@ fn fingerprint_with_argo_entries(
         nodes: &config.nodes,
         argo: &config.argo,
         argo_preferred_ips: preferred,
-        mihomo_template_sha256: file_sha256_opt(
-            &root.join("etc/vps-sub-meter/templates/mihomo.yaml"),
-        ),
-        singbox_template_sha256: file_sha256_opt(
-            &root.join("etc/vps-sub-meter/templates/sing-box.json"),
-        ),
+        mihomo_template_sha256,
+        singbox_template_sha256,
         ip_mode_cert_sha256,
     };
     let bytes = serde_json::to_vec(&input).expect("deployment fingerprint serializes");
@@ -545,11 +256,19 @@ pub fn has_pending_changes(
 }
 
 pub fn apply_all(root: &Path) -> Result<ApplyReport, ApplyError> {
-    apply_with_keys(root, false, None, None, &LiveHostOps, None)
+    apply_inputs(root, None, None, None, None)
 }
 
 pub fn rotate_node_keys(root: &Path) -> Result<ApplyReport, ApplyError> {
-    apply_with_keys(root, true, None, None, &LiveHostOps, None)
+    apply_with_keys(
+        root,
+        DeploymentInput {
+            rotate_keys: true,
+            ..DeploymentInput::default()
+        },
+        &LiveHostOps,
+        None,
+    )
 }
 
 pub fn apply_candidate(root: &Path, config: Config) -> Result<ApplyReport, ApplyError> {
@@ -561,15 +280,7 @@ pub fn apply_candidate_at_revision(
     config: Config,
     revision: Option<&str>,
 ) -> Result<ApplyReport, ApplyError> {
-    config.validate()?;
-    apply_with_keys(
-        root,
-        false,
-        Some((config, None)),
-        revision,
-        &LiveHostOps,
-        None,
-    )
+    apply_inputs(root, Some(config), revision, None, None)
 }
 
 pub fn apply_candidate_with_argo_ips(
@@ -578,18 +289,37 @@ pub fn apply_candidate_with_argo_ips(
     revision: &str,
     contents: &str,
 ) -> Result<ApplyReport, ApplyError> {
-    config.validate()?;
-    if config.argo.preferred_ips.is_some() || config.argo.preferred_ips_file.trim().is_empty() {
-        return Err(ApplyError::System("Argo 优选 IP 更新需要文件模式".into()));
-    }
+    apply_inputs(root, Some(config), Some(revision), Some(contents), None)
+}
+
+pub fn apply_inputs(
+    root: &Path,
+    candidate: Option<Config>,
+    revision: Option<&str>,
+    argo_ips: Option<&str>,
+    argo_token: Option<&str>,
+) -> Result<ApplyReport, ApplyError> {
     apply_with_keys(
         root,
-        false,
-        Some((config, Some(contents))),
-        Some(revision),
+        DeploymentInput {
+            candidate,
+            revision,
+            argo_ips,
+            argo_token,
+            ..DeploymentInput::default()
+        },
         &LiveHostOps,
         None,
     )
+}
+
+#[derive(Default)]
+struct DeploymentInput<'a> {
+    rotate_keys: bool,
+    candidate: Option<Config>,
+    revision: Option<&'a str>,
+    argo_ips: Option<&'a str>,
+    argo_token: Option<&'a str>,
 }
 
 pub fn apply_with_ops(
@@ -599,24 +329,161 @@ pub fn apply_with_ops(
     ops: &dyn HostOps,
     inject_failure: Option<FailureStage>,
 ) -> Result<ApplyReport, ApplyError> {
-    if let Some(ref cfg) = candidate {
-        cfg.validate()?;
-    }
     apply_with_keys(
         root,
-        false,
-        candidate.map(|config| (config, None)),
-        revision,
+        DeploymentInput {
+            candidate,
+            revision,
+            ..DeploymentInput::default()
+        },
         ops,
         inject_failure,
     )
 }
 
+#[derive(serde::Serialize)]
 struct UnitSnapshot {
     unit: &'static str,
     was_active: bool,
     was_enabled: bool,
     switched: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct StoredUnitSnapshot {
+    unit: String,
+    was_active: bool,
+    was_enabled: bool,
+    switched: bool,
+}
+
+impl TryFrom<StoredUnitSnapshot> for UnitSnapshot {
+    type Error = &'static str;
+
+    fn try_from(snapshot: StoredUnitSnapshot) -> Result<Self, Self::Error> {
+        let unit = MANAGED_UNITS
+            .into_iter()
+            .find(|unit| *unit == snapshot.unit)
+            .ok_or("未知的部署事务服务")?;
+        Ok(Self {
+            unit,
+            was_active: snapshot.was_active,
+            was_enabled: snapshot.was_enabled,
+            switched: snapshot.switched,
+        })
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for UnitSnapshot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        StoredUnitSnapshot::deserialize(deserializer)?
+            .try_into()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DeploymentJournal {
+    files: Vec<FileBackup>,
+    units: Option<[UnitSnapshot; 5]>,
+    hy2: Option<Hy2RuleSpec>,
+    #[serde(default)]
+    nft_table: Option<String>,
+    ufw: Option<Vec<String>>,
+}
+
+fn remove_journal(path: &Path) -> std::io::Result<()> {
+    fs::remove_file(path)?;
+    store::sync_parent(path)
+}
+
+pub fn recover(root: &Path) -> Result<bool, ApplyError> {
+    let _lock = store::lock_deployment(&root.join(VAR_DIR))?;
+    recover_interrupted(root, &LiveHostOps)
+}
+
+fn recover_interrupted(root: &Path, ops: &dyn HostOps) -> Result<bool, ApplyError> {
+    let path = root.join(store::DEPLOYMENT_JOURNAL_REL);
+    let bytes = match store::read_no_follow(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let mut journal: DeploymentJournal = serde_json::from_slice(&bytes)
+        .map_err(|error| ApplyError::System(format!("无法读取部署恢复记录: {error}")))?;
+    if journal.files.iter().any(|file| {
+        !file.path.starts_with(root)
+            || file
+                .path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+    }) || (journal.units.is_some()
+        && !((ops.is_live() && root == Path::new("/")) || ops.manage_in_sandbox()))
+    {
+        return Err(ApplyError::System(
+            "部署恢复记录与当前部署根目录不匹配".into(),
+        ));
+    }
+    for unit in journal.units.iter_mut().flatten() {
+        unit.switched = true;
+    }
+    restore_deployment(root, ops, &journal, journal.ufw.as_deref()).map_err(ApplyError::System)?;
+    remove_journal(&path)?;
+    Ok(true)
+}
+
+struct ArgoDeployment {
+    ingress: Vec<u8>,
+    unit: String,
+    token: Vec<u8>,
+    unit_changed: bool,
+    changed: bool,
+}
+
+fn stage_argo(
+    config: &Config,
+    secrets: &Secrets,
+    certs: &render::CertPaths,
+    new_token: Option<&str>,
+    backups: &[FileBackup; 3],
+    ops: &dyn HostOps,
+) -> Result<Option<ArgoDeployment>, ApplyError> {
+    if !config.argo.enabled {
+        if new_token.is_some() {
+            return Err(ApplyError::System("配置 Tunnel Token 前须启用 Argo".into()));
+        }
+        return Ok(None);
+    }
+    let token = match new_token {
+        Some(token) => {
+            let token = token.trim();
+            if token.is_empty() || token.len() > 4096 || token.chars().any(char::is_whitespace) {
+                return Err(ApplyError::System("Tunnel Token 格式无效".into()));
+            }
+            format!("{token}\n").into_bytes()
+        }
+        None => match backups[0].bytes.as_ref() {
+            Some(token) if token.iter().any(|byte| !byte.is_ascii_whitespace()) => token.clone(),
+            _ if backups[2].bytes.is_some() => {
+                return Err(ApplyError::System("托管 Argo 单元缺少 Tunnel Token".into()));
+            }
+            _ => return Ok(None),
+        },
+    };
+    let ingress = render::compile_argo_ingress(config, secrets, certs)?;
+    let bin = ops.prepare_argo(&ingress)?;
+    let unit = UNIT_ARGO.replace("{{CLOUDFLARED_BIN}}", &bin);
+    let unit_changed = backups[2].bytes.as_deref() != Some(unit.as_bytes());
+    let changed = unit_changed
+        || backups[1].bytes.as_deref() != Some(&ingress)
+        || backups[0].bytes.as_deref() != Some(&token);
+    Ok(Some(ArgoDeployment {
+        ingress,
+        unit,
+        token,
+        unit_changed,
+        changed,
+    }))
 }
 
 impl UnitSnapshot {
@@ -679,11 +546,17 @@ pub(crate) fn serve_listener_or_tls_changed(old: Option<&Config>, new: &Config) 
     let Some(old) = old else {
         return true;
     };
-    old.server != new.server
-        || old.domain != new.domain
-        || old.public_ip != new.public_ip
-        || old.argo.enabled != new.argo.enabled
-        || old.argo.loopback_sub_port != new.argo.loopback_sub_port
+    let listeners = |config: &Config| {
+        config.enabled_listeners().ok().map(|listeners| {
+            listeners
+                .into_iter()
+                .filter(|listener| listener.owner == "vsm-serve")
+                .collect::<Vec<_>>()
+        })
+    };
+    listeners(old) != listeners(new)
+        || old.effective_cert_mode() != new.effective_cert_mode()
+        || old.tls_sni() != new.tls_sni()
         || old.xray_fronts_443() != new.xray_fronts_443()
 }
 
@@ -727,24 +600,40 @@ pub fn refresh_external_certificate(
 
 fn apply_with_keys(
     root: &Path,
-    rotate_keys: bool,
-    candidate: Option<(Config, Option<&str>)>,
-    revision: Option<&str>,
+    input: DeploymentInput<'_>,
     ops: &dyn HostOps,
     inject_failure: Option<FailureStage>,
 ) -> Result<ApplyReport, ApplyError> {
-    let _lock = store::lock_exclusive(&root.join(VAR_DIR))?;
+    let DeploymentInput {
+        rotate_keys,
+        candidate,
+        revision,
+        argo_ips,
+        argo_token,
+    } = input;
+    let _lock = store::lock_deployment(&root.join(VAR_DIR))?;
+    recover_interrupted(root, ops)?;
     if let Some(revision) = revision
         && store::config_revision(root)? != revision
     {
         return Err(ApplyError::StaleConfig);
     }
 
-    let old_config = Config::load(root).ok();
-    let (config, previous_config, argo_ips) = match candidate {
-        Some((config, argo_ips)) => (config, Some(backup(root, CONFIG_REL, 0o640)?), argo_ips),
-        None => (Config::load(root)?, None, None),
+    let old_config = store::applied_config(root)?;
+    let (config, previous_config) = match candidate {
+        Some(config) => (config, Some(backup(root, CONFIG_REL, 0o640)?)),
+        None => (Config::load(root)?, None),
     };
+    config.validate()?;
+    if argo_ips.is_some()
+        && (revision.is_none()
+            || config.argo.preferred_ips.is_some()
+            || config.argo.preferred_ips_file.trim().is_empty())
+    {
+        return Err(ApplyError::System(
+            "Argo 优选 IP 更新需要当前配置 revision 和文件模式".into(),
+        ));
+    }
 
     let xray_bin = host_state::resolve_core_binary(root, "xray");
     let sb_bin = host_state::resolve_core_binary(root, "sing-box");
@@ -764,8 +653,11 @@ fn apply_with_keys(
         Some(text) => render::client::parse_argo_preferred_entries(text),
         None => render::client::load_argo_preferred_entries(root, &config),
     });
-    let fingerprint = fingerprint_with_argo_entries(root, &config, preferred.as_deref());
-    let compiled = render::compile_deployment(root, root, &config, &secrets, preferred)?;
+    let templates = render::client::ClientTemplates::load(root);
+    let fingerprint =
+        fingerprint_with_argo_entries(root, &config, preferred.as_deref(), &templates);
+    let compiled =
+        render::compile_deployment(root, root, &config, &secrets, preferred, &templates)?;
 
     let live = ops.is_live() && root == Path::new("/");
     let manage_services = live || ops.manage_in_sandbox();
@@ -816,7 +708,31 @@ fn apply_with_keys(
         backup(root, UNIT_SINGBOX_REL, 0o644)?,
         backup(root, UNIT_CERT_RENEW_SVC_REL, 0o644)?,
         backup(root, UNIT_CERT_RENEW_TIMER_REL, 0o644)?,
+        backup(root, APPLIED_CONFIG_REL, 0o640)?,
     ];
+    let argo_backups = [
+        backup(root, ARGO_TOKEN_REL, 0o600)?,
+        backup(root, ARGO_INGRESS_REL, 0o600)?,
+        backup(root, UNIT_ARGO_REL, 0o644)?,
+    ];
+    let argo = if manage_services {
+        stage_argo(
+            &config,
+            &secrets,
+            &live_certs,
+            argo_token,
+            &argo_backups,
+            ops,
+        )?
+    } else {
+        if argo_token.is_some() {
+            return Err(ApplyError::System(
+                "请在正式部署环境应用 Tunnel Token".into(),
+            ));
+        }
+        None
+    };
+    backups.extend(argo_backups);
     if let Some(prev_cfg) = previous_config {
         backups.push(prev_cfg);
     }
@@ -867,14 +783,8 @@ fn apply_with_keys(
     } else {
         false
     };
-    let mut unit_snapshots = manage_services.then(|| {
-        [
-            "vps-sub-meter.service",
-            "vps-sub-meter-xray.service",
-            "vps-sub-meter-singbox.service",
-            "vps-sub-meter-cert-renew.timer",
-        ]
-        .map(|unit| UnitSnapshot {
+    let unit_snapshots = manage_services.then(|| {
+        MANAGED_UNITS.map(|unit| UnitSnapshot {
             unit,
             was_active: ops.is_active(unit),
             was_enabled: ops.is_enabled(unit),
@@ -883,14 +793,38 @@ fn apply_with_keys(
     });
     let old_hy2 = old_config.as_ref().and_then(hy2_rule_spec);
     let new_hy2 = hy2_rule_spec(&config);
+    let nft_table = if manage_services {
+        ops.snapshot_hy2()?
+    } else {
+        None
+    };
+    let old_ufw = manage_services
+        .then(|| host_state::HostState::load_or_default(root).map(|state| state.ufw_rules))
+        .transpose()?;
 
     // Stage immutable client generation directory (current.json is NOT switched yet).
-    let gen_id = random_hex(12)?;
+    let previous_generation = store::current_generation(root)?;
+    let reuse_generation = previous_generation
+        .as_ref()
+        .is_some_and(|meta| generation_matches(root, meta, &compiled));
+    let gen_id = if reuse_generation {
+        previous_generation.as_ref().unwrap().id.clone()
+    } else {
+        random_hex(12)?
+    };
     let gen_dir = root.join(VAR_DIR).join("generations").join(&gen_id);
-    let files = write_client_bundle(&gen_dir, &compiled.clients)?;
+    let files = if reuse_generation {
+        bundle_filenames(&compiled.clients)
+    } else {
+        write_client_bundle(&gen_dir, &compiled.clients)?
+    };
     let (argo_nodes, argo_files) = match &compiled.argo_clients {
         Some(argo) => {
-            let af = write_client_bundle(&gen_dir.join("argo"), argo)?;
+            let af = if reuse_generation {
+                bundle_filenames(argo)
+            } else {
+                write_client_bundle(&gen_dir.join("argo"), argo)?
+            };
             (argo.direct_node_names.clone(), af)
         }
         None => (Vec::new(), Vec::new()),
@@ -904,8 +838,21 @@ fn apply_with_keys(
         argo_nodes,
         argo_files,
         config_fingerprint: Some(fingerprint),
+        subscription: Some(store::PublishedSubscription::from_config(&config)),
     };
 
+    let mut journal = DeploymentJournal {
+        files: backups,
+        units: unit_snapshots,
+        hy2: old_hy2,
+        nft_table,
+        ufw: old_ufw,
+    };
+    let journal_path = root.join(store::DEPLOYMENT_JOURNAL_REL);
+    let serialized = serde_json::to_vec(&journal).map_err(std::io::Error::other)?;
+    store::write_atomic(&journal_path, &serialized, 0o600)?;
+    store::sync_parent(&journal_path)?;
+    let mut firewall_touched = false;
     let result = (|| {
         if let (Some(contents), Some((path, mode))) = (argo_ips, argo_ips_path) {
             store::write_atomic_preserving_owner(&path, contents.as_bytes(), mode)?;
@@ -921,7 +868,7 @@ fn apply_with_keys(
                 &cert_base,
             )?;
         }
-        execute_differential_commit(
+        let result = execute_differential_commit(
             root,
             &config,
             old_config.as_ref(),
@@ -929,30 +876,45 @@ fn apply_with_keys(
             &previous,
             &compiled,
             &meta,
-            &backups,
-            old_hy2.as_ref(),
+            &journal.files,
+            journal.hy2.as_ref(),
             new_hy2.as_ref(),
             ops,
-            unit_snapshots.as_mut(),
+            journal.units.as_mut(),
             external_cert_changed,
+            argo.as_ref(),
             inject_failure,
-        )
+        )?;
+        if manage_services {
+            firewall_touched = true;
+            if let Some(error) = ops.sync_ufw(&collect_firewall_ports(&config)) {
+                return Err(ApplyError::System(error));
+            }
+        }
+        if inject_failure == Some(FailureStage::DuringGenerationPublish) {
+            return Err(ApplyError::System("注入失败: 批次发布失败".into()));
+        }
+        write_if_changed(
+            &root.join(CURRENT_REL),
+            &serde_json::to_vec_pretty(&meta).unwrap(),
+            0o640,
+        )?;
+        if live {
+            ops.fix_permissions(&gen_dir);
+        }
+        store::sync_parent(&root.join(CURRENT_REL))?;
+        remove_journal(&journal_path)?;
+        Ok(result)
     })();
 
     match result {
         Ok((xray_restarted, singbox_restarted, serve_restarted, hy2_rules_updated)) => {
             prune_old_generations(root, &gen_id);
-            let (firewall_warning, argo_warning) = if manage_services {
-                if live {
-                    ops.fix_permissions(&gen_dir);
-                }
-                let specs = collect_firewall_ports(&config);
-                (ops.sync_ufw(&specs), ops.refresh_argo(&config))
-            } else {
-                (None, None)
-            };
+            let argo_warning = (manage_services && config.argo.enabled && argo.is_none())
+                .then(|| "Argo 使用外部连接器；本机未配置 Tunnel Token".to_owned());
             Ok(ApplyReport {
                 generation_id: gen_id,
+                generation_changed: !reuse_generation,
                 direct_nodes: compiled.clients.direct_node_names.len(),
                 singbox_nodes: compiled.clients.singbox_node_names.len(),
                 xray_restarted,
@@ -960,16 +922,27 @@ fn apply_with_keys(
                 serve_restarted,
                 hy2_rules_updated,
                 argo_warning,
-                firewall_warning,
+                firewall_warning: None,
             })
         }
         Err(error) => {
-            let error = match &unit_snapshots {
-                Some(units) => rollback_apply(ops, units, &backups, old_hy2.as_ref(), error),
-                None => restore_files(&backups, error),
+            let old_firewall = firewall_touched.then_some(journal.ufw.as_deref()).flatten();
+            let restored = restore_deployment(root, ops, &journal, old_firewall).and_then(|()| {
+                match remove_journal(&journal_path) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error.to_string()),
+                }
+            });
+            let error = match restored {
+                Ok(()) => error,
+                Err(recovery) => ApplyError::System(format!(
+                    "{error}；部署恢复失败: {recovery}（可重试 vsm recover）"
+                )),
             };
-            if store::current_generation(root)
-                .is_ok_and(|generation| generation.is_none_or(|m| m.id != gen_id))
+            if !reuse_generation
+                && store::current_generation(root)
+                    .is_ok_and(|generation| generation.is_none_or(|m| m.id != gen_id))
             {
                 let _ = fs::remove_dir_all(&gen_dir);
             }
@@ -978,13 +951,15 @@ fn apply_with_keys(
     }
 }
 
-fn rollback_apply(
+fn restore_deployment(
+    root: &Path,
     ops: &dyn HostOps,
-    units: &[UnitSnapshot],
-    backups: &[FileBackup],
-    old_hy2: Option<&Hy2RuleSpec>,
-    error: ApplyError,
-) -> ApplyError {
+    journal: &DeploymentJournal,
+    old_ufw: Option<&[String]>,
+) -> Result<(), String> {
+    let Some(units) = &journal.units else {
+        return restore_backups(&journal.files);
+    };
     let mut failures = Vec::new();
     let mut record = |result: Result<(), ApplyError>| {
         if let Err(error) = result {
@@ -994,7 +969,9 @@ fn rollback_apply(
 
     // Release candidate listeners before starting any service with its old ports.
     for snap in units.iter().rev() {
-        if snap.switched || (!snap.was_active && ops.is_active(snap.unit)) {
+        if (snap.switched && (snap.was_active || ops.unit_exists(root, snap.unit)))
+            || (!snap.was_active && ops.is_active(snap.unit))
+        {
             record(ops.systemctl(&["stop", snap.unit]));
         }
         // Remove new enablement links while their unit files are still present.
@@ -1003,16 +980,23 @@ fn rollback_apply(
         }
     }
 
-    let error = restore_files(backups, error);
+    let files_restored = match restore_backups(&journal.files) {
+        Ok(()) => true,
+        Err(error) => {
+            record(Err(ApplyError::System(error)));
+            false
+        }
+    };
     record(ops.systemctl(&["daemon-reload"]));
-    if !ops.hy2_rule_matches(old_hy2) {
-        record(match old_hy2 {
-            Some(spec) => ops.apply_hy2(spec),
-            None => ops.cleanup_hy2(),
-        });
+    record(ops.restore_hy2(journal.hy2.as_ref(), journal.nft_table.as_deref()));
+
+    if let Some(specs) = old_ufw
+        && let Some(error) = ops.sync_ufw(specs)
+    {
+        record(Err(ApplyError::System(error)));
     }
 
-    for snap in units {
+    for snap in units.iter().filter(|_| files_restored) {
         if snap.was_enabled && !ops.is_enabled(snap.unit) {
             record(ops.systemctl(&["enable", snap.unit]));
         }
@@ -1024,12 +1008,9 @@ fn rollback_apply(
         }
     }
     if failures.is_empty() {
-        error
+        Ok(())
     } else {
-        ApplyError::System(format!(
-            "{error}；恢复运行状态失败: {}",
-            failures.join("；")
-        ))
+        Err(failures.join("；"))
     }
 }
 
@@ -1046,8 +1027,9 @@ fn execute_differential_commit(
     old_hy2: Option<&Hy2RuleSpec>,
     new_hy2: Option<&Hy2RuleSpec>,
     ops: &dyn HostOps,
-    unit_snapshots: Option<&mut [UnitSnapshot; 4]>,
+    unit_snapshots: Option<&mut [UnitSnapshot; 5]>,
     external_cert_changed: bool,
+    argo: Option<&ArgoDeployment>,
     inject_failure: Option<FailureStage>,
 ) -> Result<(bool, bool, bool, bool), ApplyError> {
     let xray_json_changed =
@@ -1080,9 +1062,18 @@ fn execute_differential_commit(
                 })
             });
 
-    if old_config.is_none_or(|old| old != config) {
+    if backups
+        .iter()
+        .any(|backup| backup.path == root.join(CONFIG_REL))
+        && Config::load(root).as_ref().ok() != Some(config)
+    {
         config.save(root)?;
     }
+    write_if_changed(
+        &root.join(APPLIED_CONFIG_REL),
+        &serde_json::to_vec(config).unwrap(),
+        0o640,
+    )?;
     if secrets != previous_secrets {
         secrets.save(root)?;
     }
@@ -1101,20 +1092,16 @@ fn execute_differential_commit(
     }
     if let Some(doc) = &compiled.singbox_server {
         store::ensure_dir_mode(&root.join("etc/vps-sub-meter/sing-box"), 0o750)?;
-        store::write_atomic_preserving_owner(
-            &root.join(SINGBOX_CONFIG_REL),
-            doc.as_bytes(),
-            0o640,
-        )?;
+        write_if_changed(&root.join(SINGBOX_CONFIG_REL), doc.as_bytes(), 0o640)?;
     }
     write_systemd_units(root, config)?;
+    if let Some(argo) = argo {
+        write_if_changed(&root.join(ARGO_TOKEN_REL), &argo.token, 0o600)?;
+        write_if_changed(&root.join(ARGO_INGRESS_REL), &argo.ingress, 0o600)?;
+        write_if_changed(&root.join(UNIT_ARGO_REL), argo.unit.as_bytes(), 0o644)?;
+    }
 
-    let Some([serve, xray, singbox, renew_timer]) = unit_snapshots else {
-        store::write_atomic_preserving_owner(
-            &root.join(CURRENT_REL),
-            &serde_json::to_vec_pretty(meta).unwrap(),
-            0o640,
-        )?;
+    let Some([serve, xray, singbox, renew_timer, connector]) = unit_snapshots else {
         return Ok((
             xray_json_changed,
             sb_json_changed,
@@ -1134,6 +1121,7 @@ fn execute_differential_commit(
     let any_unit_changed = vsm_unit_changed
         || xray_unit_changed
         || sb_unit_changed
+        || argo.is_some_and(|argo| argo.unit_changed)
         || backups[8].bytes.as_deref() != Some(UNIT_CERT_RENEW_SERVICE.as_bytes())
         || backups[9].bytes.as_deref() != Some(UNIT_CERT_RENEW_TIMER.as_bytes());
     if any_unit_changed {
@@ -1185,6 +1173,7 @@ fn execute_differential_commit(
         root,
         xray,
         compiled.xray_server.is_some(),
+        "xray",
         xray_json_changed
             || xray_unit_changed
             || (external_cert_changed
@@ -1195,11 +1184,26 @@ fn execute_differential_commit(
         root,
         singbox,
         compiled.singbox_server.is_some(),
+        "sing-box",
         sb_json_changed
             || sb_unit_non_hy2_changed
             || (external_cert_changed
                 && core_uses_certificate(config, "vps-sub-meter-singbox.service")),
     )?;
+    let listeners = config.enabled_listeners()?;
+    for (unit, owner, enabled) in [
+        (xray.unit, "xray", compiled.xray_server.is_some()),
+        (singbox.unit, "sing-box", compiled.singbox_server.is_some()),
+    ] {
+        if enabled {
+            let expected: Vec<_> = listeners
+                .iter()
+                .filter(|listener| listener.owner == owner)
+                .cloned()
+                .collect();
+            ops.verify_core_ready(unit, &expected)?;
+        }
+    }
 
     if config.manages_acme() {
         if !ops.is_active(renew_timer.unit) || !ops.is_enabled(renew_timer.unit) {
@@ -1211,20 +1215,22 @@ fn execute_differential_commit(
         renew_timer.switch(ops, &["disable", "--now"])?;
     }
 
+    if let Some(argo) = argo {
+        if !ops.is_enabled(connector.unit) {
+            ops.systemctl(&["enable", connector.unit])?;
+        }
+        let active = ops.is_active(connector.unit);
+        if argo.changed || !active {
+            connector.switch(ops, &[if active { "restart" } else { "start" }])?;
+        }
+        ops.verify_argo_ready()?;
+    } else if ops.is_active(connector.unit) || ops.is_enabled(connector.unit) {
+        connector.switch(ops, &["disable", "--now"])?;
+    }
+
     if inject_failure == Some(FailureStage::AfterServiceSwitch) {
         return Err(ApplyError::System("注入失败: 服务切换后验证中止".into()));
     }
-
-    if inject_failure == Some(FailureStage::DuringGenerationPublish) {
-        return Err(ApplyError::System("注入失败: 批次发布失败".into()));
-    }
-
-    // Publish generation pointer only after all required services and listeners are verified ready.
-    store::write_atomic_preserving_owner(
-        &root.join(CURRENT_REL),
-        &serde_json::to_vec_pretty(meta).unwrap(),
-        0o640,
-    )?;
 
     Ok((
         xray_restarted,
@@ -1239,6 +1245,7 @@ fn reconcile_core_unit(
     root: &Path,
     snapshot: &mut UnitSnapshot,
     enabled: bool,
+    core: &str,
     config_or_unit_changed: bool,
 ) -> Result<bool, ApplyError> {
     let unit = snapshot.unit;
@@ -1247,9 +1254,12 @@ fn reconcile_core_unit(
             ops.systemctl(&["enable", unit])?;
         }
         let active = ops.is_active(unit);
-        if config_or_unit_changed || !active {
+        let replaced_binary = ops
+            .main_pid(unit)
+            .zip(host_state::resolve_core_binary(root, core))
+            .is_some_and(|(pid, binary)| !ops.core_binary_is_current(pid, &binary));
+        if config_or_unit_changed || replaced_binary || !active {
             snapshot.switch(ops, &[if active { "restart" } else { "start" }])?;
-            ops.verify_unit_active(unit)?;
             return Ok(true);
         }
     } else if ops.unit_exists(root, unit) && (ops.is_active(unit) || ops.is_enabled(unit)) {
@@ -1306,6 +1316,41 @@ fn write_client_bundle(dir: &Path, bundle: &ClientBundle) -> Result<Vec<String>,
     Ok(files)
 }
 
+fn bundle_filenames(bundle: &ClientBundle) -> Vec<String> {
+    bundle
+        .artifacts()
+        .map(|(format, _)| format.filename.to_owned())
+        .collect()
+}
+
+pub(crate) fn generation_matches(
+    root: &Path,
+    meta: &GenerationMeta,
+    compiled: &CompiledDeployment,
+) -> bool {
+    fn matches_bundle(dir: &Path, bundle: &ClientBundle, files: &[String]) -> bool {
+        bundle_filenames(bundle) == files
+            && bundle.artifacts().all(|(format, body)| {
+                store::read_no_follow(&dir.join(format.filename))
+                    .is_ok_and(|bytes| bytes == body.as_bytes())
+            })
+    }
+
+    let dir = root.join(VAR_DIR).join("generations").join(&meta.id);
+    matches_bundle(&dir, &compiled.clients, &meta.files)
+        && match &compiled.argo_clients {
+            Some(argo) => matches_bundle(&dir.join("argo"), argo, &meta.argo_files),
+            None => meta.argo_files.is_empty(),
+        }
+}
+
+fn write_if_changed(path: &Path, contents: &[u8], mode: u32) -> std::io::Result<()> {
+    if store::read_no_follow(path).is_ok_and(|old| old == contents) {
+        return Ok(());
+    }
+    store::write_atomic_preserving_owner(path, contents, mode)
+}
+
 pub fn update_tokens(
     root: &Path,
     update: impl FnOnce(&mut Vec<crate::secrets::SubscriptionToken>) -> Result<(), String>,
@@ -1327,6 +1372,7 @@ pub fn update_tokens(
         .map_err(|error| restore_files(&[previous], ApplyError::Io(error)))
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct FileBackup {
     path: PathBuf,
     bytes: Option<Vec<u8>>,
@@ -1347,6 +1393,13 @@ fn backup_path(path: PathBuf, mode: u32) -> std::io::Result<FileBackup> {
 }
 
 fn restore_files(backups: &[FileBackup], error: ApplyError) -> ApplyError {
+    match restore_backups(backups) {
+        Ok(()) => error,
+        Err(failures) => ApplyError::System(format!("{error}，回滚失败: {failures}")),
+    }
+}
+
+fn restore_backups(backups: &[FileBackup]) -> Result<(), String> {
     let failures: Vec<_> = backups
         .iter()
         .filter_map(|backup| {
@@ -1368,9 +1421,9 @@ fn restore_files(backups: &[FileBackup], error: ApplyError) -> ApplyError {
         })
         .collect();
     if failures.is_empty() {
-        error
+        Ok(())
     } else {
-        ApplyError::System(format!("{error}，回滚失败: {}", failures.join("；")))
+        Err(failures.join("；"))
     }
 }
 
@@ -1409,7 +1462,7 @@ pub fn write_systemd_units(root: &Path, config: &Config) -> Result<(), ApplyErro
     Ok(())
 }
 
-fn fix_live_permissions(gen_dir: &Path) {
+pub(crate) fn fix_live_permissions(gen_dir: &Path) {
     store::chown_name(Path::new("/etc/vps-sub-meter"), Some("root"), Some("root"));
     store::chown_name(
         Path::new("/etc/vps-sub-meter/config.toml"),
@@ -1439,6 +1492,11 @@ fn fix_live_permissions(gen_dir: &Path) {
     store::chown_tree(gen_dir, Some("root"), Some("vps-sub-meter"));
     store::chown_name(
         Path::new("/var/lib/vps-sub-meter/current.json"),
+        Some("root"),
+        Some("vps-sub-meter"),
+    );
+    store::chown_name(
+        Path::new("/").join(APPLIED_CONFIG_REL).as_path(),
         Some("root"),
         Some("vps-sub-meter"),
     );
@@ -1532,7 +1590,7 @@ mod tests {
         hy2: RefCell<Option<Hy2RuleSpec>>,
         calls: RefCell<Vec<String>>,
         fail_command: Option<&'static str>,
-        ufw_warning: Option<String>,
+        ufw_failure: RefCell<Option<String>>,
         serve_binary_current: bool,
     }
 
@@ -1545,7 +1603,7 @@ mod tests {
                 hy2: RefCell::new(None),
                 calls: RefCell::new(Vec::new()),
                 fail_command: None,
-                ufw_warning: None,
+                ufw_failure: RefCell::new(None),
                 serve_binary_current: true,
             }
         }
@@ -1635,11 +1693,11 @@ mod tests {
             self.serve_binary_current
         }
 
-        fn sync_ufw(&self, _specs: &[String]) -> Option<String> {
-            self.ufw_warning.clone()
-        }
-        fn refresh_argo(&self, _config: &Config) -> Option<String> {
-            None
+        fn sync_ufw(&self, specs: &[String]) -> Option<String> {
+            self.calls
+                .borrow_mut()
+                .push(format!("sync-ufw {}", specs.join(" ")));
+            self.ufw_failure.borrow_mut().take()
         }
         fn fix_permissions(&self, _gen_dir: &Path) {}
         fn sync_external_cert(
@@ -1674,6 +1732,122 @@ mod tests {
     }
 
     #[test]
+    fn manual_listener_edit_uses_applied_state_and_repeated_apply_keeps_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut config = Config {
+            domain: "sub.example.com".into(),
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        config.save(root).unwrap();
+        crate::test_secrets::fixture(&config).save(root).unwrap();
+        let ops = FakeHostOps::new();
+        let first = apply_with_ops(root, None, None, &ops, None).unwrap();
+        config.server.extra_https_port = Some(28443);
+        config.save(root).unwrap();
+        let preview = crate::plan::build_plan(root, root, &config, false).unwrap();
+        assert!(
+            preview
+                .services
+                .iter()
+                .any(|entry| entry.unit == MANAGED_UNITS[0] && entry.action == "restart")
+        );
+        assert!(
+            preview
+                .artifacts
+                .iter()
+                .any(|entry| entry.kind == "client_generation" && entry.action == "unchanged")
+        );
+
+        let applied = apply_with_ops(root, None, None, &ops, None).unwrap();
+        assert!(applied.serve_restarted);
+        assert_eq!(applied.generation_id, first.generation_id);
+        assert_eq!(store::applied_config(root).unwrap(), Some(config));
+        let repeated = apply_with_ops(root, None, None, &ops, None).unwrap();
+        assert!(!repeated.serve_restarted);
+        assert!(!repeated.generation_changed);
+        assert_eq!(repeated.generation_id, first.generation_id);
+    }
+
+    #[test]
+    fn interrupted_deployment_restores_the_saved_files_before_allowing_other_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join(CURRENT_REL);
+        store::write_atomic(&target, b"previous", 0o640).unwrap();
+        let journal = DeploymentJournal {
+            files: vec![backup(root, CURRENT_REL, 0o640).unwrap()],
+            units: None,
+            hy2: None,
+            nft_table: None,
+            ufw: None,
+        };
+        let path = root.join(store::DEPLOYMENT_JOURNAL_REL);
+        store::write_atomic(&path, &serde_json::to_vec(&journal).unwrap(), 0o600).unwrap();
+        store::write_atomic(&target, b"interrupted", 0o640).unwrap();
+        assert!(store::lock_exclusive(&root.join(VAR_DIR)).is_err());
+        assert!(recover(root).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"previous");
+        assert!(!path.exists());
+        assert!(!recover(root).unwrap());
+        assert!(store::lock_exclusive(&root.join(VAR_DIR)).is_ok());
+    }
+
+    #[test]
+    fn failed_connector_and_firewall_changes_keep_the_previous_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = Config {
+            domain: "sub.example.com".into(),
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        config.save(root).unwrap();
+        crate::test_secrets::fixture(&config).save(root).unwrap();
+        let mut ops = FakeHostOps::new();
+        let first = apply_with_ops(root, None, None, &ops, None).unwrap();
+        let mut argo = config.clone();
+        argo.argo.enabled = true;
+        argo.argo.tunnel_domain = "tunnel.example.com".into();
+        argo.argo.sub_domain = "tunnel.example.com".into();
+        let input = || DeploymentInput {
+            candidate: Some(argo.clone()),
+            argo_token: Some("test-token"),
+            ..DeploymentInput::default()
+        };
+
+        ops.fail_command = Some("start vps-sub-meter-argo.service");
+        assert!(apply_with_keys(root, input(), &ops, None).is_err());
+        assert!(!root.join(ARGO_TOKEN_REL).exists());
+        assert_eq!(Config::load(root).unwrap(), config);
+        assert_eq!(
+            store::current_generation(root).unwrap().unwrap().id,
+            first.generation_id
+        );
+
+        ops.fail_command = None;
+        *ops.ufw_failure.borrow_mut() = Some("UFW test failure".into());
+        assert!(apply_with_keys(root, input(), &ops, None).is_err());
+        assert!(!root.join(ARGO_TOKEN_REL).exists());
+        assert!(!ops.is_active(ARGO_SERVICE));
+        assert_eq!(
+            store::current_generation(root).unwrap().unwrap().id,
+            first.generation_id
+        );
+        assert!(!root.join(store::DEPLOYMENT_JOURNAL_REL).exists());
+
+        apply_with_keys(root, input(), &ops, None).unwrap();
+        assert!(ops.is_active(ARGO_SERVICE));
+        let ingress: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(ARGO_INGRESS_REL)).unwrap()).unwrap();
+        assert_eq!(ingress["ingress"][0]["hostname"], "tunnel.example.com");
+        apply_with_ops(root, Some(config), None, &ops, None).unwrap();
+        assert!(!ops.is_active(ARGO_SERVICE));
+        assert!(!ops.is_enabled(ARGO_SERVICE));
+    }
+
+    #[test]
     fn argo_ips_update_rolls_back_with_config_and_generation() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1701,9 +1875,12 @@ mod tests {
         ] {
             let result = apply_with_keys(
                 root,
-                false,
-                Some((candidate.clone(), Some(contents))),
-                Some(expected_revision),
+                DeploymentInput {
+                    candidate: Some(candidate.clone()),
+                    argo_ips: Some(contents),
+                    revision: Some(expected_revision),
+                    ..DeploymentInput::default()
+                },
                 &ops,
                 failure,
             );
@@ -1776,16 +1953,11 @@ mod tests {
         crate::test_secrets::fixture(&cfg).save(root).unwrap();
 
         let mut ops = FakeHostOps::new();
-        ops.ufw_warning = Some("UFW 规则同步失败: mock error".into());
         let rep1 = apply_with_ops(root, None, None, &ops, None).unwrap();
         assert!(rep1.serve_restarted);
         assert!(rep1.xray_restarted);
         assert!(rep1.singbox_restarted);
         assert!(rep1.hy2_rules_updated);
-        assert_eq!(
-            rep1.firewall_warning.as_deref(),
-            Some("UFW 规则同步失败: mock error")
-        );
 
         // 1. Editing only client template: new generation publishes with ZERO service restarts!
         ops.calls.borrow_mut().clear();

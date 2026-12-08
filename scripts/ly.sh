@@ -1409,10 +1409,8 @@ initialize() {
         "$script_dir/cert.sh" self-signed "$sni" || rc=$?
       elif [[ $cert_src == managed-acme ]]; then
         acme_port=$(jq -r '.config.server.acme_port' <<<"$candidate") || rc=$?
-        https_port=$(jq -r '.config.server.https_port' <<<"$candidate") || rc=$?
         if ((rc == 0)); then
-          "$script_dir/net.sh" sync-ufw "${acme_port}/tcp" "${https_port}/tcp" || true
-          "$script_dir/cert.sh" issue "$sni" "$email" || rc=$?
+          "$script_dir/net.sh" acme-issue "$acme_port" "$sni" "$email" || rc=$?
         fi
       fi
     fi
@@ -2060,18 +2058,14 @@ manage_argo() {
         if [[ -n $ip_action ]]; then
           ips_contents=$(argo_ips_candidate "$ip_action") || { pause_if_interactive; continue; }
           updated=$(jq -c 'del(.argo.preferred_ips)' <<<"$updated") || return 1
-          confirm "$confirm_label" 1 || continue
-          vsm config apply --if-revision "$base_rev" --argo-ips-from <(printf '%s\n' "$ips_contents") <<<"$updated" || rc=$?
-        else
-          confirm "$confirm_label" 1 || continue
-          vsm config apply --if-revision "$base_rev" <<<"$updated" || rc=$?
         fi
-        if ((rc == 0)) && [[ $root == / && -f $script_dir/argo.sh ]]; then
-          if [[ -n $token ]]; then
-            bash "$script_dir/argo.sh" setup --token-stdin <<<"$token" || rc=$?
-          elif ((reuse_token)); then
-            bash "$script_dir/argo.sh" setup --reuse-token || rc=$?
-          fi
+        confirm "$confirm_label" 1 || continue
+        local -a apply_args=(config apply --if-revision "$base_rev")
+        if [[ -n $token && $root == / ]]; then apply_args+=(--argo-token-from /dev/fd/3); fi
+        if [[ -n $ip_action ]]; then
+          vsm "${apply_args[@]}" --argo-ips-from /dev/fd/4 3<<<"$token" 4<<<"$ips_contents" <<<"$updated" || rc=$?
+        else
+          vsm "${apply_args[@]}" 3<<<"$token" <<<"$updated" || rc=$?
         fi
         pause_if_interactive
         ;;
@@ -2079,9 +2073,6 @@ manage_argo() {
         confirm '确认停用 Argo 隧道并重新应用配置' 2 || continue
         updated=$(jq -c '.argo.enabled = false' <<<"$current") || return 1
         vsm config apply --if-revision "$base_rev" <<<"$updated" || rc=$?
-        if ((rc == 0)) && [[ $root == / && -f $script_dir/argo.sh ]]; then
-          bash "$script_dir/argo.sh" disable || true
-        fi
         pause_if_interactive
         ;;
       3)
@@ -2164,8 +2155,7 @@ manage_domain() {
         printf '订阅模式：%s  订阅域名：%s\n' "$mode" "$sni" >&2
         confirm '确认保存域名配置、签发/同步 TLS 证书并启用 HTTPS' 1 || continue
         if [[ $root == / ]]; then
-          "$script_dir/net.sh" sync-ufw "${acme_port}/tcp" "${https_port}/tcp" || true
-          "$script_dir/cert.sh" issue "$sni" "$email" || rc=$?
+          "$script_dir/net.sh" acme-issue "$acme_port" "$sni" "$email" || rc=$?
         fi
         if ((rc == 0)); then
           jq -c '.config' <<<"$candidate" | vsm config apply --if-revision "$base_rev" || rc=$?
@@ -2236,7 +2226,6 @@ manage_domain() {
         else
           confirm "确认检查并续期域名证书 ($cur_domain)" 2 || continue
           if [[ $root == / ]]; then
-            "$script_dir/net.sh" sync-ufw "${acme_port}/tcp" "${https_port}/tcp" || true
             "$script_dir/cert.sh" renew "$cur_domain" || rc=$?
             pause_if_interactive
           fi
@@ -2307,7 +2296,6 @@ manage_certificate() {
         elif ! is_ip_host "$domain" && [[ $cert_mode != ip ]]; then
           confirm '确认检查并续期证书' 2 || continue
           if [[ $root == / ]]; then
-            "$script_dir/net.sh" sync-ufw "${acme_port}/tcp" "${https_port}/tcp" || true
             bash "$script_dir/cert.sh" renew "$sni" || rc=$?
             pause_if_interactive
           fi
@@ -2333,8 +2321,7 @@ manage_certificate() {
         email=$answer
         confirm "确认申请或复用 Let's Encrypt 证书" 2 || continue
         if [[ $root == / ]]; then
-          "$script_dir/net.sh" sync-ufw "${acme_port}/tcp" "${https_port}/tcp" || true
-          bash "$script_dir/cert.sh" issue "$sni" "$email" || rc=$?
+          "$script_dir/net.sh" acme-issue "$acme_port" "$sni" "$email" || rc=$?
           pause_if_interactive
         fi
         ;;

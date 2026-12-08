@@ -18,7 +18,7 @@
 
 新装向导可使用模板默认端口、随机端口，或逐个手动输入端口。随机方案让 `vless-reality-pqc` 优先使用可用的 `443/tcp`，其余节点使用 `20000–29999`。域名模式下 REALITY 可与订阅 HTTPS 通过 SNI 复用 `443/tcp`。已有部署可通过 `ly` 的 `11. 节点端口设置` 修改单个节点、套用模板或重新随机分配。证书管理采用纯 Shell `acme.sh`，新装部署无需 Python 依赖。
 
-REALITY 新装默认 SNI 是 `www.icloud.com`，来自 `/etc/vps-sub-meter/templates/default-config.toml` 的 `[nodes.vless_reality_pqc]` → `decoy_sni`，编辑模板即可调整新装默认值。已有部署应在主配置 `/etc/vps-sub-meter/config.toml` 里编辑同一字段，运行 `vsm apply` 后刷新客户端订阅。
+REALITY 新装默认 SNI 是 `www.icloud.com`。可将 `/usr/local/lib/vps-sub-meter/defaults/default-config.toml` 复制到 `/etc/vps-sub-meter/templates/`，编辑 `[nodes.vless_reality_pqc]` 的 `decoy_sni` 来调整新装默认值。已有部署可编辑主配置中的同一字段，运行 `vsm apply` 后刷新客户端订阅。
 
 另可选原生集成 **Cloudflare Argo 隧道优选订阅**。无域名直连 IP 模式可同时启用 Argo。本机订阅使用 `http://127.0.0.1:<http_fallback_port>/sub/…`，可通过 SSH 转发访问。公网 Argo 订阅使用 `https://<argo.sub_domain>/sub/…`，两个链接分别提供各自的节点配置。`ly` 的 `2. 查看订阅与二维码` 可选直连或 Argo，再选客户端格式。`7. 管理 Argo 隧道` 可检查本机与公网订阅。Argo 节点和订阅域名的 DNS 需指向该隧道，域名相同时本机生成的回源规则按 URL 路径分流。若在 Cloudflare 控制台配置了回源规则，也应将 `/sub/…` 指向 Argo 订阅回源端口，并将节点 WebSocket 路径指向对应 WS 入站。
 
@@ -56,11 +56,11 @@ sudo /usr/local/lib/vps-sub-meter/upgrade.sh
 
 - 主程序：`/usr/local/bin/vps-sub-meter`（快捷命令 `vsm`）。`ly` 指向外置 Bash 菜单 `/usr/local/lib/vps-sub-meter/ly.sh`。
 - 主配置：`/etc/vps-sub-meter/config.toml`（修改后运行 `vsm apply` 校验并生效）。主配置完整时可独立读取。旧配置缺少必填字段时，用默认模板补齐，主配置中已填写的值优先。
-- 默认配置模板：仓库的 `templates/default-config.toml` 安装到 `/etc/vps-sub-meter/templates/default-config.toml`。新装向导从这里读取默认值，确认后保存到主配置。升级默认保留已安装模板。
+- 发行默认模板随程序更新，可从 `/usr/local/lib/vps-sub-meter/defaults/` 复制到 `/etc/vps-sub-meter/templates/` 定制。与发行模板一致的旧副本会自动迁回发行默认值，已定制的模板会保留。
 - 密钥仓库：`/etc/vps-sub-meter/secrets.json`（`0600 root:root`，绝不进入订阅目录）
-- 外置客户端模板：`/etc/vps-sub-meter/templates/{mihomo.yaml, sing-box.json}`
+- 外置客户端模板位于 `/etc/vps-sub-meter/templates/{mihomo.yaml, sing-box.json}`。Mihomo 的 `proxies`、`proxy-groups` 和 sing-box 的 `outbounds` 由生成器填充。路由保留模板规则并插入协议必需规则。
 - 运维脚本库：`/usr/local/lib/vps-sub-meter/{cores.sh, cert.sh, net.sh, argo.sh, upgrade.sh, uninstall.sh, migrate_legacy.py, migrate-sbctl.sh}`
-- 订阅批次与流量账本：`/var/lib/vps-sub-meter/{current.json, serve-auth.json, traffic-state.json, generations/, certificates/}`
+- 已生效配置和订阅批次位于 `/var/lib/vps-sub-meter/{applied-config.json,current.json,generations/}`，同目录保存证书及授权摘要，流量账本位于 `runtime/traffic-state.json`。
 
 ## 精简订阅端点
 
@@ -95,6 +95,8 @@ ly                     # 初始化、查订阅、管理 Token、轮换节点密�
 vsm status             # 查看订阅批次与实时流量
 vsm sub --qr           # 输出订阅链接与终端二维码
 vsm apply              # 校验外部配置/模板，检查官方内核后平滑生效
+vsm plan --json        # 查看脱敏部署计划、待预检项及订阅批次动作
+vsm recover            # 恢复中断的本地部署
 vsm traffic checkpoint # 立即刷新流量账本到磁盘
 ```
 
@@ -106,9 +108,11 @@ vsm traffic checkpoint # 立即刷新流量账本到磁盘
 
 IP 模式的 HTTP 订阅仅监听本机，其中包含连接凭据和指纹。远程设备可通过 SSH 转发访问，或改用 Argo 或域名 HTTPS 订阅。代理节点继续使用 VPS 的公网地址。手动更换 IP 模式证书后，运行 `vsm apply` 重新生成配置，再用 `cert.sh reload www.bing.com` 让内核加载证书，并通过可信渠道刷新客户端。
 
-节点和 Argo 在 `config.toml` 中编辑，保存后执行 `vsm apply`。Argo 隧道部署用 `argo.sh setup` 隐藏输入 Token，自动化可用 `argo.sh setup --token-stdin` 从标准输入读取。组件更新用 `cores.sh update`，证书续期用 `cert.sh renew`，内核参数调优用 `net.sh tune-sysctl`。这些脚本安装在 `/usr/local/lib/vps-sub-meter/`。
+节点和 Argo 在 `config.toml` 中编辑，保存后执行 `vsm apply`。托管 Argo 通过 `ly` 隐藏输入 Tunnel Token，自动化可使用 `vsm apply --argo-token-from FILE` 或 `argo.sh setup --token-stdin`。连接器就绪后才发布托管 Argo 订阅。未设置本机 Token 的部署仍支持外部管理的连接器。组件更新用 `cores.sh update`，证书续期用 `cert.sh renew`，内核参数调优用 `net.sh tune-sysctl`。这些脚本安装在 `/usr/local/lib/vps-sub-meter/`。
 
 ## 脚本接口
+
+`vsm config prepare` 输出候选配置及 `base_revision`。通过 `vsm config apply --if-revision REVISION` 提交候选 JSON。`vsm apply --json` 返回批次 ID、`generation_changed` 和重启结果。重复应用会校验运行状态，并保留内容相同的订阅批次。
 
 `vsm status --json` 返回字节数、重置时间戳和当前批次。管理员可用 `vsm sub --json` 读取 `direct` 及可选的 `argo` 订阅链接。这些链接含私有凭据。用 `--token-name 名称` 选择指定设备，用 `--qr-format clash|sing-box|shadowrocket` 选择终端二维码格式。Argo Shadowrocket 二维码可用 `vsm sub --argo --qr-format shadowrocket` 输出。
 
