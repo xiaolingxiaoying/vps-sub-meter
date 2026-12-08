@@ -85,6 +85,7 @@ if [[ "$ROOT" == "/" ]]; then
   done < <(systemctl list-unit-files 'sbctl*' '*argo-sub*' --no-legend 2>/dev/null | awk '{print $1}' || true)
   for u in "${LEGACY_UNITS[@]}"; do
     systemctl disable --now "$u" 2>/dev/null || true
+    systemctl reset-failed "$u" 2>/dev/null || true
   done
 
   nft delete table ip hy2_porthop 2>/dev/null || true

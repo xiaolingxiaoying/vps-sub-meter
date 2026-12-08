@@ -106,6 +106,23 @@ enum TrafficCmd {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // A live deployment can restart the proxy carrying the administrator's SSH session.
+    #[cfg(unix)]
+    if cli.root == Path::new("/")
+        && matches!(
+            &cli.command,
+            Commands::Apply { .. }
+                | Commands::Recover
+                | Commands::Config {
+                    cmd: admin::ConfigCmd::Apply { .. } | admin::ConfigCmd::RefreshExternal { .. }
+                }
+                | Commands::Keys { .. }
+        )
+        && unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) } == libc::SIG_ERR
+    {
+        eprintln!("错误: 无法保护部署事务免受 SIGHUP 中断");
+        return ExitCode::from(2);
+    }
     // 守护进程保持 SIGPIPE 忽略，避免客户端断开导致进程退出；短生命周期 CLI 命令恢复默认行为以兼容管道退出
     #[cfg(unix)]
     if !matches!(cli.command, Commands::Serve) {

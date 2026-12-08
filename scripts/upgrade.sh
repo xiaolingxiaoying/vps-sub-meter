@@ -10,6 +10,7 @@ set -euo pipefail
 # Signature placeholder replaced by prepare-installer.py in signed releases.
 VSM_PUBLIC_KEY_PEM='@VSM_RELEASE_PUBLIC_KEY_PEM@'
 # @VSM_RELEASE_CHECKS@
+# @VSM_CORE_PATHS@
 REPO_SLUG="xiaolingxiaoying/vps-sub-meter"
 
 usage() {
@@ -125,7 +126,7 @@ create_verified_backup() (
   [[ ${#rel_paths[@]} -gt 0 ]] || return 0
 
   mkdir -p "$(dirname "$out_path")" || return
-  local meta_dir tmp_tar cur_ver="none"
+  local meta_dir tmp_tar u active enabled cur_ver="none"
   meta_dir=$(mktemp -d) || return
   if ! tmp_tar=$(mktemp "$(dirname "$out_path")/.pre-vsm-upgrade.XXXXXX.tar.gz.tmp"); then
     rmdir -- "$meta_dir"
@@ -150,10 +151,9 @@ create_verified_backup() (
       for u in vps-sub-meter.service vps-sub-meter-xray.service vps-sub-meter-singbox.service \
                vps-sub-meter-argo.service sub-server.service caddy.service sb.service \
                sing-box.service sbctl.service sbctl-xray.service xray.service sing-box-pqc.service; do
-        printf 'unit=%s active=%s enabled=%s\n' \
-          "$u" \
-          "$(systemctl is-active "$u" 2>/dev/null || echo inactive)" \
-          "$(systemctl is-enabled "$u" 2>/dev/null || echo disabled)"
+        active=$(systemctl is-active "$u" 2>/dev/null) || active=${active:-inactive}
+        enabled=$(systemctl is-enabled "$u" 2>/dev/null) || enabled=${enabled:-disabled}
+        printf 'unit=%s active=%s enabled=%s\n' "$u" "${active%%$'\n'*}" "${enabled%%$'\n'*}"
       done
     fi
   } >"${meta_dir}/upgrade-snapshot-meta.txt" || return
@@ -317,20 +317,32 @@ restore_upgrade_rollback() {
 }
 
 finish_upgrade() {
-  local status=$1 root=$2
+  local status=$1 root=$2 keep_work=0
   trap - EXIT
   # Leave the recovery archive on disk if restoring the previous version fails.
   if ((status && UPGRADE_ROLLBACK)); then
     echo "升级失败，正在恢复升级前的项目文件与服务..." >&2
     if ! recover_saved_upgrade "$root" "$ROLLBACK_DIR"; then
       echo "升级回滚未完成，恢复快照保留于 $ROLLBACK_DIR，升级前备份位于 $BACKUP。" >&2
-      exit "$status"
+      keep_work=1
+    else
+      echo "已恢复升级前的项目文件与服务。" >&2
     fi
-    echo "已恢复升级前的项目文件与服务。" >&2
   fi
-  if [[ -n ${ROLLBACK_STAGE:-} ]]; then rm -rf -- "$ROLLBACK_STAGE"; fi
-  rm -rf -- "$WORK_DIR"
+  if [[ -n ${upgrade_console_fd:-} ]]; then
+    cat "$WORK_DIR/deployment.log" >&"$upgrade_console_fd" || true
+  fi
+  if ((!keep_work)); then
+    if [[ -n ${ROLLBACK_STAGE:-} ]]; then rm -rf -- "$ROLLBACK_STAGE"; fi
+    rm -rf -- "$WORK_DIR"
+  fi
   exit "$status"
+}
+
+buffer_deployment_output() {
+  # SSH can close stdout/stderr at the same time as SIGHUP during a restart.
+  exec {upgrade_console_fd}>&1
+  exec >"$WORK_DIR/deployment.log" 2>&1
 }
 
 recover_saved_upgrade() {
@@ -601,18 +613,14 @@ print("\x1f".join(str(x).replace("\x1f", " ") for x in [
       fi
     fi
 
-    local xray_bin="" sb_bin=""
-    for cand in /usr/local/lib/vps-sub-meter/bin/xray /usr/local/bin/xray; do
-      [[ -x "$cand" ]] && { xray_bin="$cand"; break; }
-    done
-    for cand in /usr/local/lib/vps-sub-meter/bin/sing-box /usr/local/bin/sing-box; do
-      [[ -x "$cand" ]] && { sb_bin="$cand"; break; }
-    done
-    if [[ -n "$xray_bin" ]]; then
-      xray_ver=$("$xray_bin" version 2>/dev/null | awk 'NR==1{print "v" $2}' || echo "已安装")
+    if ! declare -F vsm_version_label >/dev/null; then
+      local core_helper="$(dirname -- "${BASH_SOURCE[0]}")/core-paths.sh"
+      if [[ ! -r $core_helper ]]; then core_helper=/usr/local/lib/vps-sub-meter/core-paths.sh; fi
+      if [[ -r $core_helper ]]; then . "$core_helper"; fi
     fi
-    if [[ -n "$sb_bin" ]]; then
-      sb_ver=$("$sb_bin" version 2>/dev/null | awk 'NR==1{print "v" $3}' || echo "已安装")
+    if declare -F vsm_version_label >/dev/null; then
+      xray_ver=$(vsm_version_label xray vps-sub-meter-xray.service "$(vsm_installed_core / xray || true)")
+      sb_ver=$(vsm_version_label sing-box vps-sub-meter-singbox.service "$(vsm_installed_core / sing-box || true)")
     fi
     vsm_st=$(check_svc_state vps-sub-meter.service)
     xray_st=$(check_svc_state vps-sub-meter-xray.service)
@@ -713,6 +721,24 @@ if [[ "$EXISTING_GEN" == "none" && ! -d "$ROLLBACK_DIR" && $RECOVER_ONLY -eq 0 ]
   exit 3
 fi
 
+# Ignore a hangup from the SSH session before any recovery or service switch.
+trap '' HUP
+if [[ -n ${SSH_CONNECTION:-} ]]; then
+  read -r ssh_peer _ ssh_local _ <<<"$SSH_CONNECTION"
+  public_ip=$(check_toml_val /etc/vps-sub-meter/config.toml public_ip || true)
+  if [[ $ssh_peer == 127.* || $ssh_peer == ::1 || $ssh_peer == "$ssh_local" || $ssh_peer == "$public_ip" ]] ||
+    ip -o addr show 2>/dev/null | awk -v peer="$ssh_peer" '{split($4,a,"/"); if(a[1]==peer) found=1} END {exit !found}'; then
+    echo '警告：此 SSH 连接来自本机或节点 IP。重启代理可能断开会话，建议使用直连或备用线路。' >&2
+  fi
+fi
+
+WORK_DIR=$(mktemp -d)
+UPGRADE_ROLLBACK=0
+ROLLBACK_STAGE=""
+trap 'finish_upgrade "$?" /' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 if ((RECOVER_ONLY)); then
   if [[ ! -d "$ROLLBACK_DIR" ]]; then
     echo '当前无待恢复的程序升级。'
@@ -723,6 +749,7 @@ if ((RECOVER_ONLY)); then
   . "$lock_helper"
   vsm_lock_operation / upgrade
   if [[ -d "$ROLLBACK_DIR" ]]; then
+    buffer_deployment_output
     recover_saved_upgrade / "$ROLLBACK_DIR"
     echo '已恢复上次程序升级前的部署。'
   else
@@ -743,13 +770,6 @@ if ((!TEMPLATES_ONLY)); then
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates curl jq openssl socat tar unzip nftables iproute2 >/dev/null
 fi
-
-WORK_DIR=$(mktemp -d)
-UPGRADE_ROLLBACK=0
-ROLLBACK_STAGE=""
-trap 'finish_upgrade "$?" /' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 STAGE_DIR=""
 if [[ -n "$LOCAL_DIR" ]]; then
@@ -816,6 +836,7 @@ else
   STAGE_DIR="$WORK_DIR"
 fi
 
+buffer_deployment_output
 if ((TEMPLATES_ONLY)); then
   if [[ ! -f $STAGE_DIR/scripts/sing-box-template.sh || ! -f $STAGE_DIR/templates/sing-box-1.15.jq ]]; then
     echo '此签名发行包不含版本化 sing-box 订阅模板。' >&2

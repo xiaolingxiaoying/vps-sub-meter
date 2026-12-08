@@ -573,11 +573,15 @@ fi
                 newline="\n",
             )
             (global_bin / "sing-box").write_text(
-                "#!/usr/bin/env bash\necho 'sing-box version 1.14.2'\n",
+                "#!/usr/bin/env bash\necho 'sing-box version 1.14.8'\n",
                 encoding="utf-8",
                 newline="\n",
             )
             (root / "usr/local/share/xray").mkdir(parents=True)
+            (root / "usr/local/share/xray/geoip.dat").write_bytes(b"geoip fixture")
+            extra_assets = root / "usr/local/share/xray/custom"
+            extra_assets.mkdir()
+            (extra_assets / "rules.dat").write_bytes(b"custom rules")
 
             root_b = to_bash_path(root)
             fake_b = to_bash_path(fake_bin)
@@ -598,14 +602,70 @@ fi
             res2 = run_bash(
                 f"""
                 export PATH='{fake_b}':"$PATH"
+                umask 077
                 bash '{cores_sh}' ensure --root '{root_b}' --cores xray,sing-box --migrate-managed
+                lib='{root_b}/usr/local/lib/vps-sub-meter'
+                [[ $(stat -c %a "$lib" "$lib/bin" "$lib/share" "$lib/share/xray" '{root_b}/usr/local/share/xray' |
+                  sort -u) == 755 ]]
+                [[ $(stat -c %a "$lib/share/xray/geoip.dat") == 644 ]]
                 """,
             )
             self.assertEqual(res2.returncode, 0, res2.stderr)
             self.assertTrue((root / "usr/local/lib/vps-sub-meter/bin/xray").is_file())
             self.assertTrue((root / "usr/local/lib/vps-sub-meter/bin/sing-box").is_file())
+            self.assertEqual(
+                (root / "usr/local/lib/vps-sub-meter/share/xray/custom/rules.dat").read_bytes(),
+                b"custom rules",
+            )
             state2 = (root / "var/lib/vps-sub-meter/host-state.json").read_text(encoding="utf-8")
             self.assertIn('"managed"', state2)
+
+            downgrade = run_bash(
+                f"PATH='{fake_b}':$PATH SING_BOX_VERSION=1.14.4 "
+                f"bash '{cores_sh}' update --root '{root_b}' --cores sing-box"
+            )
+            self.assertEqual(downgrade.returncode, 2, downgrade.stdout + downgrade.stderr)
+            self.assertIn("--allow-downgrade", downgrade.stderr)
+
+    def test_core_update_restores_manifest_binary_and_missing_file_after_apply_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = to_bash_path(Path(tmp))
+            helpers = to_bash_path(REPO_ROOT / "scripts/core-paths.sh")
+            result = run_bash(
+                f"""
+                state='{root}/var/lib/vps-sub-meter'
+                bin='{root}/usr/local/bin'
+                mkdir -p "$state" "$bin"
+                printf 'old manifest' >"$state/host-state.json"
+                printf 'old binary' >"$bin/xray"
+                chmod 0755 "$bin/xray"
+                printf '#!/bin/bash\\n[[ $3 == recover ]] || exit 7\\n' >"$bin/vps-sub-meter"
+                chmod 0755 "$bin/vps-sub-meter"
+                set +e
+                (
+                  set -e
+                  source '{helpers}'
+                  component_units=()
+                  vsm_snapshot_components '{root}' "$state/host-state.json" "$bin/xray" \
+                    "$bin/sing-box" "$state/new-assets/rules.dat" "$state/new-assets"
+                  printf 'new manifest' >"$state/host-state.json"
+                  printf 'new binary' >"$bin/xray"
+                  chmod 0600 "$bin/xray"
+                  touch "$bin/sing-box"
+                  mkdir "$state/new-assets"
+                  touch "$state/new-assets/rules.dat"
+                  vsm_apply_component_update
+                )
+                rc=$?
+                set -e
+                [[ $rc == 7 ]]
+                [[ $(cat "$state/host-state.json") == 'old manifest' ]]
+                [[ $(cat "$bin/xray") == 'old binary' && $(stat -c %a "$bin/xray") == 755 ]]
+                [[ ! -e $bin/sing-box && ! -e $state/new-assets ]]
+                ! compgen -G "$state/.component-update.*"
+                """,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_singbox_template_follows_core_and_preserves_client_pin_and_overrides(self):
         cores_sh = to_bash_path(REPO_ROOT / "scripts/cores.sh")
@@ -671,6 +731,7 @@ fi
             root = Path(tmp)
             ly_lib = root / "ly_lib.sh"
             ly_lib.write_text("\n".join(ly_lines[:-1]) + "\n", encoding="utf-8", newline="\n")
+            shutil.copyfile(REPO_ROOT / "scripts/core-paths.sh", root / "core-paths.sh")
             fake_bin = root / "bin"
             cache_dir = root / "cache"
             fake_bin.mkdir(parents=True)
@@ -721,11 +782,16 @@ fi
                 set +e
                 source '{ly_lib_b}'
 
-                # 1. extract_cf_version
-                v_rel=$(extract_cf_version '{cf_release_b}')
+                # 1. Read stable versions and show a staged binary beside the running one.
+                v_rel=$(vsm_core_version cloudflared '{cf_release_b}')
                 [[ $v_rel == '2026.11.2' ]] || {{ echo "unexpected release ver: $v_rel" >&2; exit 11; }}
-                v_dev=$(extract_cf_version '{cf_dev_b}' || true)
+                v_dev=$(vsm_core_version cloudflared '{cf_dev_b}' || true)
                 [[ -z $v_dev ]] || {{ echo "unexpected dev ver: $v_dev" >&2; exit 12; }}
+                label=$(
+                  vsm_running_bin() {{ printf '%s' '{cf_release_b}'; }}
+                  vsm_version_label cloudflared vps-sub-meter-argo.service '{cf_dev_b}'
+                )
+                [[ $label == '2026.11.2 → 待切换 未知' ]] || exit 12
 
                 # 2. read_version_cache (legacy cache missing cloudflared= vs fresh cache)
                 now=$(date +%s)
@@ -771,6 +837,7 @@ fi
                 VPS_INFO_LOADED=1
 
                 CUR_CF_VER='2026.11.2'
+                CF_VERSION_LABEL=$CUR_CF_VER
                 LATEST_CF_VER='2026.12.0'
                 SVC_ARGO_STATE='运行中'
                 evaluate_update_flags
@@ -783,6 +850,7 @@ fi
                 grep -Fq 'cloudflared: [运行中] v2026.11.2 (最新)' <<<"$out_cur" || {{ echo "missing latest badge in:\n$out_cur" >&2; exit 20; }}
 
                 CUR_CF_VER='未安装'
+                CF_VERSION_LABEL=$CUR_CF_VER
                 SVC_ARGO_STATE='未运行'
                 LATEST_CF_VER='2026.12.0'
                 evaluate_update_flags

@@ -11,6 +11,9 @@ fi
 prefix=${root%/}
 config_path=$prefix/etc/vps-sub-meter/config.toml
 script_dir=$prefix/usr/local/lib/vps-sub-meter
+core_helper=$script_dir/core-paths.sh
+if [[ ! -r $core_helper ]]; then core_helper="$(dirname -- "${BASH_SOURCE[0]}")/core-paths.sh"; fi
+. "$core_helper" || exit 2
 
 vsm() { "$prefix/usr/local/bin/vps-sub-meter" --root "$root" "$@"; }
 
@@ -50,6 +53,9 @@ CUR_VSM_VER=''
 CUR_XRAY_VER='未安装'
 CUR_SB_VER='未安装'
 CUR_CF_VER='未安装'
+XRAY_VERSION_LABEL='未安装'
+SB_VERSION_LABEL='未安装'
+CF_VERSION_LABEL='未安装'
 SVC_VSM_RAW=''
 SVC_XRAY_RAW=''
 SVC_SB_RAW=''
@@ -757,15 +763,9 @@ resolve_cf_bin() {
   return 1
 }
 
-extract_cf_version() {
-  local cf_bin=$1 raw=''
-  raw=$("$cf_bin" --version 2>/dev/null | awk 'NR==1{ for (i=1; i<=NF; i++) if ($i ~ /^v?[0-9]+(\.[0-9]+)+([-.][0-9A-Za-z.]+)?$/) { print $i; exit } }' || true)
-  [[ -n $raw ]] && normalize_ver "$raw"
-}
-
 collect_core_and_versions() {
   local force_ver=${1:-0}
-  local vsm_ver='' xray_ver='' sb_ver='' cf_ver=''
+  local vsm_ver=''
   if [[ -n $DASH_STATUS_JSON ]]; then
     vsm_ver=$(jq -r '.version // empty' <<<"$DASH_STATUS_JSON" 2>/dev/null || true)
   fi
@@ -774,47 +774,22 @@ collect_core_and_versions() {
   fi
   CUR_VSM_VER=$(normalize_ver "$vsm_ver")
 
-  local xray_bin='' sb_bin='' cf_bin=''
-  for xray_bin in "$prefix/usr/local/lib/vps-sub-meter/bin/xray" "$prefix/usr/local/bin/xray"; do
-    [[ -x $xray_bin ]] && break
-    xray_bin=''
-  done
-  if [[ -n $xray_bin ]]; then
-    if [[ $root == / ]]; then
-      xray_ver=$("$xray_bin" version 2>/dev/null | awk 'NR==1{print $2}' || true)
-      CUR_XRAY_VER=$(normalize_ver "${xray_ver:-未知}")
-    else
-      CUR_XRAY_VER='已部署'
-    fi
+  local xray_bin sb_bin cf_bin
+  xray_bin=$(vsm_installed_core "$root" xray || true)
+  sb_bin=$(vsm_installed_core "$root" sing-box || true)
+  cf_bin=$(resolve_cf_bin || true)
+  if [[ $root == / ]]; then
+    XRAY_VERSION_LABEL=$(vsm_version_label xray vps-sub-meter-xray.service "$xray_bin")
+    SB_VERSION_LABEL=$(vsm_version_label sing-box vps-sub-meter-singbox.service "$sb_bin")
+    CF_VERSION_LABEL=$(vsm_version_label cloudflared vps-sub-meter-argo.service "$cf_bin")
   else
-    CUR_XRAY_VER='未安装'
+    XRAY_VERSION_LABEL=$([[ -n $xray_bin ]] && printf '已部署' || printf '未安装')
+    SB_VERSION_LABEL=$([[ -n $sb_bin ]] && printf '已部署' || printf '未安装')
+    CF_VERSION_LABEL=$([[ -n $cf_bin ]] && printf '已部署' || printf '未安装')
   fi
-
-  for sb_bin in "$prefix/usr/local/lib/vps-sub-meter/bin/sing-box" "$prefix/usr/local/bin/sing-box"; do
-    [[ -x $sb_bin ]] && break
-    sb_bin=''
-  done
-  if [[ -n $sb_bin ]]; then
-    if [[ $root == / ]]; then
-      sb_ver=$("$sb_bin" version 2>/dev/null | awk 'NR==1{print $3}' || true)
-      CUR_SB_VER=$(normalize_ver "${sb_ver:-未知}")
-    else
-      CUR_SB_VER='已部署'
-    fi
-  else
-    CUR_SB_VER='未安装'
-  fi
-
-  if cf_bin=$(resolve_cf_bin); then
-    if [[ $root == / ]]; then
-      cf_ver=$(extract_cf_version "$cf_bin")
-      CUR_CF_VER=${cf_ver:-未知}
-    else
-      CUR_CF_VER='已部署'
-    fi
-  else
-    CUR_CF_VER='未安装'
-  fi
+  CUR_XRAY_VER=$(normalize_ver "${XRAY_VERSION_LABEL%% →*}")
+  CUR_SB_VER=$(normalize_ver "${SB_VERSION_LABEL%% →*}")
+  CUR_CF_VER=$(normalize_ver "${CF_VERSION_LABEL%% →*}")
 
   refresh_systemd_states
 
@@ -1113,7 +1088,8 @@ format_iec_bytes() {
 }
 
 format_ver_badge() {
-  local cur=$1 svc=$2 has_upd=$3 latest=$4
+  local cur=${1%% →*} svc=$2 has_upd=$3 latest=$4
+  local pending=${1#"$cur"}
   local cur_disp upd_disp=''
   if [[ $cur == '未安装' || $cur == '已部署' || $cur == '未知' ]]; then
     cur_disp=$(paint 33 "$cur")
@@ -1125,7 +1101,7 @@ format_ver_badge() {
   elif [[ -n $latest && $cur != '未安装' && $cur != '已部署' && $cur != '未知' ]]; then
     upd_disp=" $(paint 2 '(最新)')"
   fi
-  printf '[%s] %s%s' "$svc" "$cur_disp" "$upd_disp"
+  printf '[%s] %s%s%s' "$svc" "$cur_disp" "$pending" "$upd_disp"
 }
 
 menu_entry_str() {
@@ -1279,9 +1255,9 @@ render_main_menu_body() {
       hr_line '─' '2'
       local vsm_badge xray_badge sb_badge cf_badge
       vsm_badge=$(format_ver_badge "${CUR_VSM_VER:-?}" "$SVC_VSM_STATE" "$HAS_VSM_UPDATE" "$LATEST_VSM_VER")
-      xray_badge=$(format_ver_badge "$CUR_XRAY_VER" "$SVC_XRAY_STATE" "$HAS_XRAY_UPDATE" "$LATEST_XRAY_VER")
-      sb_badge=$(format_ver_badge "$CUR_SB_VER" "$SVC_SB_STATE" "$HAS_SB_UPDATE" "$LATEST_SB_VER")
-      cf_badge=$(format_ver_badge "$CUR_CF_VER" "$SVC_ARGO_STATE" "$HAS_CF_UPDATE" "$LATEST_CF_VER")
+      xray_badge=$(format_ver_badge "$XRAY_VERSION_LABEL" "$SVC_XRAY_STATE" "$HAS_XRAY_UPDATE" "$LATEST_XRAY_VER")
+      sb_badge=$(format_ver_badge "$SB_VERSION_LABEL" "$SVC_SB_STATE" "$HAS_SB_UPDATE" "$LATEST_SB_VER")
+      cf_badge=$(format_ver_badge "$CF_VERSION_LABEL" "$SVC_ARGO_STATE" "$HAS_CF_UPDATE" "$LATEST_CF_VER")
       print_kv_pair '控制面 vsm' "$vsm_badge" 'Xray 内核' "$xray_badge"
       print_kv_pair 'sing-box 内核' "$sb_badge" 'cloudflared' "$cf_badge"
 
@@ -2356,7 +2332,7 @@ menu_argo() {
       printf ' [已保存 Token]' >&2
     fi
     printf '\n' >&2
-    local cf_line="  cloudflared   : ${CUR_CF_VER}"
+    local cf_line="  cloudflared   : ${CF_VERSION_LABEL}"
     if [[ -n $LATEST_CF_VER ]]; then
       cf_line+="  |  GitHub 最新: ${LATEST_CF_VER}"
       if ((HAS_CF_UPDATE)); then
@@ -2374,8 +2350,9 @@ menu_argo() {
     menu_item 3 '优选 IP 管理（查看 / 覆盖 / 追加 / 清空）'
     menu_item 4 '检查本机与公网订阅连通性'
     menu_item 5 '重新生成 Cloudflared 回源规则'
+    menu_item 6 '更新 cloudflared'
     menu_item 0 '返回主菜单'
-    choose 5 '选择 Argo 操作' 0 || return 0
+    choose 6 '选择 Argo 操作' 0 || return 0
     case $answer in
       1)
         if ((has_saved_token)); then
@@ -2456,6 +2433,7 @@ menu_argo() {
           pause_if_interactive
         fi
         ;;
+      6) update_cloudflared_menu ;;
     esac
   done
 }
@@ -3014,8 +2992,8 @@ update_cores_submenu() {
     rc=0
     use_latest=0
     menu_heading '主菜单 › 更新、模板与卸载 › 更新代理内核'
-    printf '  Xray 当前    : %s%s\n' "$CUR_XRAY_VER" "${LATEST_XRAY_VER:+  |  GitHub 最新: $LATEST_XRAY_VER}"
-    printf '  sing-box 当前: %s%s\n\n' "$CUR_SB_VER" "${LATEST_SB_VER:+  |  GitHub 最新: $LATEST_SB_VER}"
+    printf '  Xray 当前    : %s%s\n' "$XRAY_VERSION_LABEL" "${LATEST_XRAY_VER:+  |  GitHub 最新: $LATEST_XRAY_VER}"
+    printf '  sing-box 当前: %s%s\n\n' "$SB_VERSION_LABEL" "${LATEST_SB_VER:+  |  GitHub 最新: $LATEST_SB_VER}"
     if ((HAS_XRAY_UPDATE || HAS_SB_UPDATE)) && [[ -n $LATEST_XRAY_VER || -n $LATEST_SB_VER ]]; then
       menu_item 1 '更新到脚本指定稳定版本'
       menu_item 2 '更新到 GitHub 最新 Release 版本'
@@ -3041,14 +3019,26 @@ update_cores_submenu() {
         bash "$script_dir/cores.sh" update "${cores_opt[@]}" || rc=$?
       fi
     fi
-    if ((rc == 0)) && [[ -e $config_path ]]; then
-      vsm apply || rc=$?
-    fi
     if ((rc == 0)); then
       invalidate_version_cache
+      collect_core_and_versions
     fi
     pause_if_interactive
   done
+}
+
+update_cloudflared_menu() {
+  if [[ $root != / ]]; then
+    printf '沙箱模式下不支持更新 cloudflared。\n' >&2
+  elif confirm '确认从 GitHub 更新 cloudflared 并切换现有连接器' 2; then
+    if bash "$script_dir/argo.sh" update; then
+      invalidate_version_cache
+      collect_core_and_versions
+    fi
+  else
+    return 0
+  fi
+  pause_if_interactive
 }
 
 manage_singbox_template_submenu() {
@@ -3150,13 +3140,17 @@ menu_update_uninstall() {
     menu_item 2 "$core_label"
     menu_item 3 '管理 sing-box 订阅模板'
     menu_item 4 '卸载 vps-sub-meter' 31
+    local cf_label='更新 cloudflared'
+    if ((HAS_CF_UPDATE)); then cf_label+=" $(paint '1;33' '(有新版)')"; fi
+    menu_item 5 "$cf_label"
     menu_item 0 '返回主菜单'
-    choose 4 '选择操作' 0 || return 0
+    choose 5 '选择操作' 0 || return 0
     case $answer in
       1) upgrade_vsm_submenu || true ;;
       2) update_cores_submenu || true ;;
       3) manage_singbox_template_submenu || true ;;
       4) uninstall_vsm || true ;;
+      5) update_cloudflared_menu ;;
     esac
   done
 }

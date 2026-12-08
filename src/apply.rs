@@ -399,6 +399,9 @@ fn remove_journal(path: &Path) -> std::io::Result<()> {
 
 pub fn recover(root: &Path) -> Result<bool, ApplyError> {
     let _lock = store::lock_deployment(&root.join(VAR_DIR))?;
+    if root == Path::new("/") {
+        fix_runtime_permissions()?;
+    }
     recover_interrupted(root, &LiveHostOps)
 }
 
@@ -433,6 +436,7 @@ fn recover_interrupted(root: &Path, ops: &dyn HostOps) -> Result<bool, ApplyErro
 }
 
 struct ArgoDeployment {
+    binary: PathBuf,
     ingress: Vec<u8>,
     unit: String,
     token: Vec<u8>,
@@ -478,6 +482,7 @@ fn stage_argo(
         || backups[1].bytes.as_deref() != Some(&ingress)
         || backups[0].bytes.as_deref() != Some(&token);
     Ok(Some(ArgoDeployment {
+        binary: PathBuf::from(bin),
         ingress,
         unit,
         token,
@@ -612,6 +617,10 @@ fn apply_with_keys(
         argo_token,
     } = input;
     let _lock = store::lock_deployment(&root.join(VAR_DIR))?;
+    let live = ops.is_live() && root == Path::new("/");
+    if live {
+        fix_runtime_permissions()?;
+    }
     recover_interrupted(root, ops)?;
     if let Some(revision) = revision
         && store::config_revision(root)? != revision
@@ -659,7 +668,6 @@ fn apply_with_keys(
     let compiled =
         render::compile_deployment(root, root, &config, &secrets, preferred, &templates)?;
 
-    let live = ops.is_live() && root == Path::new("/");
     let manage_services = live || ops.manage_in_sandbox();
     let live_certs = render::cert_paths(root, &config);
     let staged_cert = if manage_services && config.is_external_cert() {
@@ -733,6 +741,9 @@ fn apply_with_keys(
         None
     };
     backups.extend(argo_backups);
+    if live {
+        backups.push(backup(root, host_state::HOST_STATE_REL, 0o640)?);
+    }
     if let Some(prev_cfg) = previous_config {
         backups.push(prev_cfg);
     }
@@ -893,6 +904,20 @@ fn apply_with_keys(
         }
         if inject_failure == Some(FailureStage::DuringGenerationPublish) {
             return Err(ApplyError::System("注入失败: 批次发布失败".into()));
+        }
+        if live {
+            let mut state = host_state::HostState::load_or_default(root)?;
+            let count = state.units_managed.len();
+            for unit in MANAGED_UNITS
+                .into_iter()
+                .filter(|unit| *unit != ARGO_SERVICE || argo.is_some())
+            {
+                state.record_unit(unit);
+            }
+            state.record_unit("vps-sub-meter-cert-renew.service");
+            if state.units_managed.len() != count {
+                state.save(root)?;
+            }
         }
         write_if_changed(
             &root.join(CURRENT_REL),
@@ -1220,7 +1245,10 @@ fn execute_differential_commit(
             ops.systemctl(&["enable", connector.unit])?;
         }
         let active = ops.is_active(connector.unit);
-        if argo.changed || !active {
+        let binary_changed = ops
+            .main_pid(connector.unit)
+            .is_some_and(|pid| !ops.core_binary_is_current(pid, &argo.binary));
+        if argo.changed || !active || binary_changed {
             connector.switch(ops, &[if active { "restart" } else { "start" }])?;
         }
         ops.verify_argo_ready()?;
@@ -1276,7 +1304,11 @@ fn preflight_kernels(
     sb_bin: Option<&Path>,
 ) -> Result<(), ApplyError> {
     let require = root == Path::new("/");
-    let asset_dir = host_state::resolve_xray_asset_dir(root);
+    let asset_dir = if require {
+        PathBuf::from(host_state::resolve_xray_asset_unit_path(root))
+    } else {
+        host_state::resolve_xray_asset_dir(root)
+    };
     for (doc_opt, bin_opt, is_xray, err_msg) in [
         (
             xray,
@@ -1293,15 +1325,49 @@ fn preflight_kernels(
     ] {
         let Some(doc) = doc_opt else { continue };
         match bin_opt {
-            Some(bin) => check_kernel_config_with_asset(
-                bin,
-                is_xray,
-                doc,
-                is_xray.then_some(asset_dir.as_path()),
-            )?,
+            Some(bin) => {
+                if require {
+                    let user = if is_xray { "xray" } else { "sing-box" };
+                    let exec_path = host_state::resolve_core_unit_exec_path(root, user);
+                    if Path::new(&exec_path) != bin {
+                        return Err(ApplyError::System(format!(
+                            "登记的 {user} 服务二进制不可用: {exec_path}"
+                        )));
+                    }
+                    check_service_access(user, "-x", Path::new(&exec_path))?;
+                    if is_xray
+                        && (asset_dir.exists()
+                            || doc.contains("geoip:")
+                            || doc.contains("geosite:"))
+                    {
+                        check_service_access(user, "-x", &asset_dir)?;
+                        for name in ["geoip.dat", "geosite.dat"] {
+                            let asset = asset_dir.join(name);
+                            if asset.exists() {
+                                check_service_access(user, "-r", &asset)?;
+                            }
+                        }
+                    }
+                }
+                check_kernel_config_with_asset(bin, is_xray, doc, is_xray.then_some(&asset_dir))?;
+            }
             None if require => return Err(ApplyError::System(err_msg.into())),
             None => {}
         }
+    }
+    Ok(())
+}
+
+fn check_service_access(user: &str, mode: &str, path: &Path) -> Result<(), ApplyError> {
+    let status = Command::new("runuser")
+        .args(["-u", user, "--", "/usr/bin/test", mode])
+        .arg(path)
+        .status()?;
+    if !status.success() {
+        return Err(ApplyError::System(format!(
+            "服务用户 {user} 无法访问 {}（检查 {mode} 失败）",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -1459,6 +1525,54 @@ pub fn write_systemd_units(root: &Path, config: &Config) -> Result<(), ApplyErro
         UNIT_CERT_RENEW_TIMER.as_bytes(),
         0o644,
     )?;
+    Ok(())
+}
+
+// Fix executable and asset traversal before preflight or an interrupted rollback starts a unit.
+#[cfg(unix)]
+fn fix_runtime_permissions() -> Result<(), ApplyError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown};
+
+    let lib = Path::new("/usr/local/lib/vps-sub-meter");
+    let legacy_assets = Path::new("/usr/local/share/xray");
+    let paths = [
+        (lib.to_owned(), 0o755),
+        (lib.join("defaults"), 0o755),
+        (lib.join("bin"), 0o755),
+        (lib.join("share"), 0o755),
+        (lib.join("share/xray"), 0o755),
+        (lib.join("share/xray/geoip.dat"), 0o644),
+        (lib.join("share/xray/geosite.dat"), 0o644),
+        (legacy_assets.to_owned(), 0o755),
+        (PathBuf::from("/etc/sysctl.d/99-vps-sub-meter.conf"), 0o644),
+    ];
+    for (path, mode) in paths {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if meta.is_symlink() && (mode == 0o644 || !path.starts_with(lib)) {
+            continue;
+        }
+        if (mode == 0o755 && !meta.is_dir()) || (mode == 0o644 && !meta.is_file()) {
+            return Err(ApplyError::System(format!(
+                "运行路径类型无效: {}",
+                path.display()
+            )));
+        }
+        if meta.uid() != 0 || meta.gid() != 0 {
+            lchown(&path, Some(0), Some(0))?;
+        }
+        if meta.mode() & 0o7777 != mode {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn fix_runtime_permissions() -> Result<(), ApplyError> {
     Ok(())
 }
 

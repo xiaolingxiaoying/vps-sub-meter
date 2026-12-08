@@ -13,7 +13,7 @@ blue()  { echo -e "\033[36m\033[01m$*\033[0m"; }
 
 LOCAL_DIR=""
 FORCE_TEMPLATES=0
-RUNTIME_SCRIPTS=(ly.sh cores.sh sing-box-template.sh cert.sh net.sh argo.sh migrate-sbctl.sh migrate_legacy.py upgrade.sh uninstall.sh operation-lock.sh)
+RUNTIME_SCRIPTS=(ly.sh cores.sh core-paths.sh sing-box-template.sh cert.sh net.sh argo.sh migrate-sbctl.sh migrate_legacy.py upgrade.sh uninstall.sh operation-lock.sh)
 DEFAULT_TEMPLATES=(default-config.toml mihomo.yaml sing-box.json)
 SING_BOX_VARIANT=sing-box-1.15.jq
 
@@ -241,12 +241,16 @@ ensure_accounts_and_dirs() {
 
   prepare_state_directory
   prepare_acme_webroot
+  local lib="${prefix}/usr/local/lib/vps-sub-meter"
+  vsm_public_dir "$ROOT" "$lib"
+  for d in "$lib/defaults" "$lib/bin" "$lib/share" "$lib/share/xray" "${prefix}/usr/local/share/xray"; do
+    if [[ -d $d && ! -L $d ]]; then vsm_public_dir "$ROOT" "$d"; fi
+  done
   mkdir -p "${prefix}/etc/vps-sub-meter/templates" \
            "${prefix}/etc/vps-sub-meter/xray" \
            "${prefix}/etc/vps-sub-meter/sing-box" \
            "${prefix}/var/lib/vps-sub-meter/certificates" \
            "${prefix}/var/lib/vps-sub-meter/generations" \
-           "${prefix}/usr/local/lib/vps-sub-meter" \
            "${prefix}/usr/local/bin"
 
   if [[ "$ROOT" == "/" ]]; then
@@ -309,7 +313,7 @@ EOF
     ln -sfn "${prefix}/usr/local/lib/vps-sub-meter/ly.sh" "${prefix}/usr/local/bin/ly"
   fi
 
-  mkdir -p "$lib/defaults"
+  vsm_public_dir "$ROOT" "$lib/defaults"
   for t in "${DEFAULT_TEMPLATES[@]}"; do
     override="${prefix}/etc/vps-sub-meter/templates/$t"
     if [[ -e "$override" || -L "$override" ]]; then
@@ -325,6 +329,7 @@ EOF
 }
 
 if [[ -n "$LOCAL_DIR" ]]; then
+  . "$LOCAL_DIR/scripts/core-paths.sh"
   if [[ "$ROOT" == / ]]; then
     . "$LOCAL_DIR/scripts/operation-lock.sh"
     vsm_lock_operation "$ROOT"
@@ -383,6 +388,7 @@ if [[ -n "$bundle_url" && -n "$bundle_sha" ]]; then
 fi
 
 check_payload "$work_dir"
+. "$work_dir/scripts/core-paths.sh"
 if [[ "$ROOT" == / ]]; then
   . "$work_dir/scripts/operation-lock.sh"
   vsm_lock_operation "$ROOT"

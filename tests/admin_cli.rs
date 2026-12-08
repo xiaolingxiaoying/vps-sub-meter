@@ -38,6 +38,18 @@ impl Sandbox {
         path
     }
 
+    #[cfg(unix)]
+    fn install_menu(&self) -> PathBuf {
+        self.write(
+            "usr/local/lib/vps-sub-meter/core-paths.sh",
+            include_str!("../scripts/core-paths.sh"),
+        );
+        self.write(
+            "usr/local/lib/vps-sub-meter/ly.sh",
+            include_str!("../scripts/ly.sh"),
+        )
+    }
+
     fn cli(&self, args: &[&str], input: Option<&Value>) -> Output {
         let input = input.map(Value::to_string);
         self.cli_with_input(args, input.as_deref())
@@ -353,8 +365,7 @@ fn bash_menu_cancels_before_writes_and_reuses_previewed_ports() {
     use std::os::unix::fs::symlink;
 
     let sandbox = Sandbox::new();
-    let script_path = "usr/local/lib/vps-sub-meter/ly.sh";
-    sandbox.write(script_path, include_str!("../scripts/ly.sh"));
+    let script = sandbox.install_menu();
     let executable = sandbox.root().join("usr/local/bin/vps-sub-meter");
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
     symlink(env!("CARGO_BIN_EXE_vps-sub-meter"), executable).unwrap();
@@ -366,7 +377,7 @@ fn bash_menu_cancels_before_writes_and_reuses_previewed_ports() {
 
     let run_menu = |input: &str| -> Output {
         let mut process = Command::new("/bin/bash")
-            .arg(sandbox.root().join(script_path))
+            .arg(&script)
             .arg("--root")
             .arg(sandbox.root())
             .stdin(Stdio::piped())
@@ -458,10 +469,7 @@ fn bash_menu_configures_argo_preferred_ips_and_keeps_file_mode_available() {
     use vps_sub_meter::store::{current_generation, read_generation_file};
 
     let sandbox = Sandbox::new();
-    let script = sandbox.write(
-        "usr/local/lib/vps-sub-meter/ly.sh",
-        include_str!("../scripts/ly.sh"),
-    );
+    let script = sandbox.install_menu();
     sandbox.write(
         "usr/local/lib/vps-sub-meter/argo.sh",
         include_str!("../scripts/argo.sh"),
@@ -577,10 +585,7 @@ fn bash_menu_updates_traffic_schedule_without_losing_usage() {
     use vps_sub_meter::traffic::TRAFFIC_REL;
 
     let sandbox = Sandbox::new();
-    let script = sandbox.write(
-        "usr/local/lib/vps-sub-meter/ly.sh",
-        include_str!("../scripts/ly.sh"),
-    );
+    let script = sandbox.install_menu();
     let executable = sandbox.root().join("usr/local/bin/vps-sub-meter");
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
     symlink(env!("CARGO_BIN_EXE_vps-sub-meter"), executable).unwrap();
@@ -656,8 +661,7 @@ fn bash_menu_domain_config_switches_ip_http_to_https() {
     use std::os::unix::fs::symlink;
 
     let sandbox = Sandbox::new();
-    let script_path = "usr/local/lib/vps-sub-meter/ly.sh";
-    sandbox.write(script_path, include_str!("../scripts/ly.sh"));
+    let script = sandbox.install_menu();
     let executable = sandbox.root().join("usr/local/bin/vps-sub-meter");
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
     symlink(env!("CARGO_BIN_EXE_vps-sub-meter"), executable).unwrap();
@@ -685,7 +689,7 @@ fn bash_menu_domain_config_switches_ip_http_to_https() {
 
     let run_menu = |input: &str| -> Output {
         let mut process = Command::new("/bin/bash")
-            .arg(sandbox.root().join(script_path))
+            .arg(&script)
             .arg("--root")
             .arg(sandbox.root())
             .stdin(Stdio::piped())
@@ -997,10 +1001,7 @@ fn bash_menu_requires_initialized_for_keys_rotate_and_apply() {
     use std::os::unix::fs::symlink;
 
     let sandbox = Sandbox::new();
-    let script = sandbox.write(
-        "usr/local/lib/vps-sub-meter/ly.sh",
-        include_str!("../scripts/ly.sh"),
-    );
+    let script = sandbox.install_menu();
     let executable = sandbox.root().join("usr/local/bin/vps-sub-meter");
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
     symlink(env!("CARGO_BIN_EXE_vps-sub-meter"), executable).unwrap();
@@ -1063,8 +1064,7 @@ fn bash_menu_external_cert_and_node_controls_work_and_cancel_cleanly() {
     use std::os::unix::fs::symlink;
 
     let sandbox = Sandbox::new();
-    let script_path = "usr/local/lib/vps-sub-meter/ly.sh";
-    sandbox.write(script_path, include_str!("../scripts/ly.sh"));
+    let script = sandbox.install_menu();
     let executable = sandbox.root().join("usr/local/bin/vps-sub-meter");
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
     symlink(env!("CARGO_BIN_EXE_vps-sub-meter"), executable).unwrap();
@@ -1078,7 +1078,7 @@ fn bash_menu_external_cert_and_node_controls_work_and_cancel_cleanly() {
 
     let run_menu = |input: &str| -> Output {
         let mut process = Command::new("/bin/bash")
-            .arg(sandbox.root().join(script_path))
+            .arg(&script)
             .arg("--root")
             .arg(sandbox.root())
             .stdin(Stdio::piped())

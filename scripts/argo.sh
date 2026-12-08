@@ -14,6 +14,8 @@ TOKEN_FILE="${ARGO_DIR}/vps-sub-meter-argo.token"
 ARGO_UNIT="vps-sub-meter-argo.service"
 MANAGED_CF="${prefix}/usr/local/lib/vps-sub-meter/bin/cloudflared"
 HOST_STATE="${prefix}/var/lib/vps-sub-meter/host-state.json"
+script_dir=$(dirname -- "${BASH_SOURCE[0]}")
+. "$script_dir/core-paths.sh"
 
 record_cloudflared_state() {
   local ownership=${1:?} bin_path=${2:?}
@@ -70,20 +72,13 @@ resolve_cloudflared() {
   return 1
 }
 
-install_cloudflared() (
-  if resolve_cloudflared >/dev/null 2>&1; then
-    return 0
-  fi
-  local version=2026.11.2 arch digest candidate
-  case "$(dpkg --print-architecture)" in
-    amd64) arch=amd64; digest=56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf ;;
-    arm64) arch=arm64; digest=04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281 ;;
-    *) echo "不支持的架构" >&2; return 2 ;;
-  esac
-  mkdir -p "$(dirname "$MANAGED_CF")" || return
+install_cloudflared_binary() (
+  local version=$1 arch=$2 digest=$3 candidate actual
+  vsm_public_dir "$VSM_ROOT" "$prefix/usr/local/lib/vps-sub-meter" || return
+  vsm_public_dir "$VSM_ROOT" "$(dirname "$MANAGED_CF")" || return
   candidate=$(mktemp "${MANAGED_CF}.XXXXXX") || return
   trap 'rm -f -- "$candidate"' EXIT
-  curl --disable -fsSL --proto '=https' --retry 3 \
+  curl --disable -fsSL --proto '=https' --retry 3 --max-time 120 \
     -o "$candidate" \
     "https://github.com/cloudflare/cloudflared/releases/download/${version}/cloudflared-linux-${arch}" || return
   if ! printf '%s  %s\n' "$digest" "$candidate" | sha256sum --check --status; then
@@ -91,9 +86,80 @@ install_cloudflared() (
     return 2
   fi
   chmod 0755 "$candidate" || return
+  actual=$(vsm_core_version cloudflared "$candidate") || return
+  if [[ ${actual#v} != "$version" ]]; then
+    echo 'cloudflared 工件版本与 Release 不一致。' >&2
+    return 2
+  fi
   mv -fT -- "$candidate" "$MANAGED_CF" || return
-  record_cloudflared_state "managed" "/usr/local/lib/vps-sub-meter/bin/cloudflared"
+  record_cloudflared_state managed "${MANAGED_CF#"$prefix"}"
 )
+
+install_cloudflared() {
+  if resolve_cloudflared >/dev/null 2>&1; then return 0; fi
+  case "$(dpkg --print-architecture)" in
+    amd64) install_cloudflared_binary 2026.11.2 amd64 56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf ;;
+    arm64) install_cloudflared_binary 2026.11.2 arm64 04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281 ;;
+    *) echo '不支持的架构' >&2; return 2 ;;
+  esac
+}
+
+update_cloudflared() {
+  if [[ $VSM_ROOT != / || $EUID != 0 ]]; then
+    echo '请在正式部署环境使用 root 更新 cloudflared。' >&2
+    return 2
+  fi
+  trap '' HUP
+  . "$script_dir/operation-lock.sh"
+  vsm_lock_operation "$VSM_ROOT"
+
+  local arch asset release version digest installed current='' running running_version='' vsm
+  arch=$(dpkg --print-architecture)
+  case $arch in amd64|arm64) ;; *) echo '不支持的架构' >&2; return 2 ;; esac
+  asset="cloudflared-linux-$arch"
+  release=$(curl --disable -fsSL --proto '=https' --retry 3 --max-time 30 \
+    'https://api.github.com/repos/cloudflare/cloudflared/releases/latest')
+  version=$(jq -er '.tag_name | strings | select(test("^[0-9]{4}\\.[0-9]+\\.[0-9]+$"))' <<<"$release")
+  digest=$(jq -r --arg asset "$asset" '.assets[] | select(.name == $asset) | .digest // empty' <<<"$release")
+  digest=${digest#sha256:}
+  if [[ ! $digest =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo '无法获取 Cloudflare 官方 SHA-256 摘要，已中止更新。' >&2
+    return 2
+  fi
+
+  vsm=/usr/local/bin/vps-sub-meter
+  local apply=0 enabled
+  if systemctl is-active --quiet "$ARGO_UNIT"; then
+    apply=1
+  elif [[ -s $TOKEN_FILE && -f /etc/vps-sub-meter/config.toml ]]; then
+    enabled=$("$vsm" config show | jq -er '.argo.enabled | tostring')
+    if [[ $enabled == true ]]; then apply=1; fi
+  fi
+  if ((apply)); then "$vsm" recover >/dev/null; fi
+
+  installed=$(vsm_installed_core "$VSM_ROOT" cloudflared || true)
+  if [[ -n $installed ]]; then current=$(vsm_core_version cloudflared "$installed" 2>/dev/null || true); fi
+  if running=$(vsm_running_bin "$ARGO_UNIT"); then
+    running_version=$(vsm_core_version cloudflared "$running" 2>/dev/null || true)
+  fi
+  if dpkg --compare-versions "${current#v}" gt "$version" || dpkg --compare-versions "${running_version#v}" gt "$version"; then
+    echo '已部署的 cloudflared 比 GitHub 最新稳定版更新，已取消降级。' >&2
+    return 2
+  fi
+  if [[ ${current#v} == "$version" ]] && { ((!apply)) || [[ $installed -ef $running ]]; }; then
+    printf 'cloudflared 已是 %s。\n' "$version"
+    return
+  fi
+
+  component_units=("$ARGO_UNIT")
+  vsm_snapshot_components "$VSM_ROOT" "$HOST_STATE" "$MANAGED_CF"
+  if [[ ${current#v} != "$version" ]]; then
+    install_cloudflared_binary "$version" "$arch" "$digest"
+  fi
+  if ((apply)); then vsm_apply_component_update; fi
+  component_committed=1
+  printf 'cloudflared %s 已更新。\n' "$version"
+}
 
 probe_subscription() {
   local target=$1 protocol=$2 max_time=$3
@@ -500,6 +566,9 @@ case "$CMD" in
   check)
     check_connector
     ;;
+  update)
+    update_cloudflared
+    ;;
   disable)
     vsm_bin="${prefix}/usr/local/bin/vps-sub-meter"
     current=$("$vsm_bin" --root "$VSM_ROOT" config show --with-revision)
@@ -521,7 +590,7 @@ case "$CMD" in
     cmd_ips_clear "$@"
     ;;
   *)
-    echo "用法: $0 {setup [--token-stdin|--reuse-token]|refresh [--require-token]|check|disable|ips-path|ips-show|ips-set [--no-geoip] [--append] [--stdout] ...|ips-clear [--stdout]}" >&2
+    echo "用法: $0 {setup [--token-stdin|--reuse-token]|refresh [--require-token]|check|update|disable|ips-path|ips-show|ips-set [--no-geoip] [--append] [--stdout] ...|ips-clear [--stdout]}" >&2
     exit 2
     ;;
 esac
