@@ -240,12 +240,16 @@ pub fn revoke(root: &Path, name: &str) -> Result<(), String> {
         .insert(credentials.id.clone(), Status::Pending);
     journal.save(root).map_err(|err| err.to_string())?;
 
-    drain(root, &config, credentials)
-        .map_err(|err| format!("链接已停用，节点断连待完成，请重试同名吊销：{err}"))?;
+    drain(root, &config, credentials)?;
     journal
         .credentials
         .insert(credentials.id.clone(), Status::Complete);
     journal.save(root).map_err(|err| err.to_string())
+}
+
+enum DrainTarget<'a> {
+    Xray(&'a str),
+    SingBox,
 }
 
 fn drain(
@@ -253,6 +257,27 @@ fn drain(
     config: &Config,
     credentials: &SubscriptionNodeCredentials,
 ) -> Result<(), String> {
+    drain_with(config, credentials, |tag, target| match target {
+        DrainTarget::Xray(uuid) => drain_xray(root, tag, &credentials.id, uuid),
+        DrainTarget::SingBox => drain_singbox(root, tag, &credentials.id),
+    })
+}
+
+// Try every enabled inbound. Report only tags, never raw control errors or credentials.
+fn drain_with(
+    config: &Config,
+    credentials: &SubscriptionNodeCredentials,
+    mut send: impl FnMut(&str, DrainTarget<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut confirmed = 0;
+    let mut failed = Vec::new();
+    let mut attempt = |tag: &str, target: Option<DrainTarget<'_>>| {
+        if target.is_some_and(|target| send(tag, target).is_ok()) {
+            confirmed += 1;
+        } else {
+            failed.push(tag.to_owned());
+        }
+    };
     for (enabled, tag, uuid) in [
         (
             config.nodes.vless_reality_pqc.enabled,
@@ -266,19 +291,17 @@ fn drain(
         ),
     ] {
         if enabled {
-            drain_xray(root, tag, &credentials.id, uuid)?;
+            attempt(tag, Some(DrainTarget::Xray(uuid)));
         }
     }
     if config.argo.enabled {
-        if !supported(config) {
-            return Err("存在尚未支持精确断连的 Argo 入站".into());
-        }
         for ws in &config.argo.ws_inbounds {
-            let uuid = credentials
+            let target = credentials
                 .argo_uuids
                 .get(&ws.id)
-                .ok_or("缺少 Argo 节点身份")?;
-            drain_xray(root, &format!("argo-{}", ws.id), &credentials.id, uuid)?;
+                .filter(|_| ws.engine == EngineKind::Xray && ws.protocol == WsProtocol::Vless)
+                .map(|uuid| DrainTarget::Xray(uuid));
+            attempt(&format!("argo-{}", ws.id), target);
         }
     }
     for (enabled, tag) in [
@@ -287,10 +310,17 @@ fn drain(
         (config.nodes.tuic_bbr.enabled, "tuic-bbr"),
     ] {
         if enabled {
-            drain_singbox(root, tag, &credentials.id)?;
+            attempt(tag, Some(DrainTarget::SingBox));
         }
     }
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "已停用下载，{confirmed} 个入站已确认，{} 待断连，请重试同名吊销",
+            failed.join("、")
+        ))
+    }
 }
 
 fn drain_xray(root: &Path, tag: &str, id: &str, uuid: &str) -> Result<(), String> {
@@ -440,6 +470,55 @@ mod tests {
     }
 
     #[test]
+    fn drain_continues_after_first_failure_and_keeps_credentials_out_of_error() {
+        let cfg = test_defaults();
+        let credentials = SubscriptionNodeCredentials::generate(&cfg).unwrap();
+        for failure in ["vless-reality-pqc", "anytls-tcp"] {
+            let mut attempted = Vec::new();
+            let error = drain_with(&cfg, &credentials, |tag, _| {
+                attempted.push(tag.to_owned());
+                if tag == failure {
+                    Err(credentials.anytls_password.clone())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert_eq!(
+                attempted,
+                [
+                    "vless-reality-pqc",
+                    "vless-xhttp-pqc",
+                    "anytls-tcp",
+                    "hysteria2-hop",
+                    "tuic-bbr"
+                ]
+            );
+            assert!(error.contains("4 个入站已确认"));
+            assert!(error.contains(failure));
+            assert!(!error.contains(&credentials.anytls_password));
+        }
+        drain_with(&cfg, &credentials, |_, _| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn missing_argo_identity_is_recorded_while_other_targets_continue() {
+        let mut cfg = test_defaults();
+        cfg.argo.enabled = true;
+        let mut credentials = SubscriptionNodeCredentials::generate(&cfg).unwrap();
+        let missing = &cfg.argo.ws_inbounds[0].id;
+        credentials.argo_uuids.remove(missing);
+        let mut attempted = Vec::new();
+        let error = drain_with(&cfg, &credentials, |tag, _| {
+            attempted.push(tag.to_owned());
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.contains(&format!("argo-{missing}")));
+        assert!(attempted.iter().any(|tag| tag == "tuic-bbr"));
+    }
+
+    #[test]
     fn prepare_filters_revoked_users_and_removes_stale_socket() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -569,7 +648,8 @@ mod tests {
 
         // Unreachable core leaves Pending status for retry.
         let err = revoke(root, "default").unwrap_err();
-        assert!(err.contains("待完成"));
+        assert!(err.contains("请重试同名吊销"));
+        assert!(err.contains("个入站已确认"));
         assert_eq!(
             Revocations::load(root).unwrap().status(&cred_id),
             Some(Status::Pending)

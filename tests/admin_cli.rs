@@ -5,11 +5,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
-#[cfg(unix)]
-use vps_sub_meter::secrets::SECRETS_REL;
 use vps_sub_meter::{
     config::{CONFIG_REL, DEFAULT_CONFIG_REL},
-    store::{CURRENT_REL, SERVE_AUTH_REL},
+    secrets::SECRETS_REL,
+    store::{APPLIED_CONFIG_REL, CURRENT_REL, DEPLOYMENT_JOURNAL_REL, SERVE_AUTH_REL},
 };
 
 struct Sandbox(TempDir);
@@ -110,6 +109,63 @@ impl Sandbox {
         args.extend(extra);
         self.json(&args)
     }
+}
+
+fn token_hash(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+fn generation_id(sandbox: &Sandbox) -> String {
+    serde_json::from_slice::<Value>(&sandbox.file(CURRENT_REL)).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn secrets_json(sandbox: &Sandbox) -> Value {
+    serde_json::from_slice(&sandbox.file(SECRETS_REL)).unwrap()
+}
+
+fn serve_auth_json(sandbox: &Sandbox) -> Value {
+    serde_json::from_slice(&sandbox.file(SERVE_AUTH_REL)).unwrap()
+}
+
+fn subscription_token(sandbox: &Sandbox, name: &str) -> String {
+    let sub = sandbox.json(&["sub", "--json", "--token-name", name]);
+    sub["direct"]["index"]
+        .as_str()
+        .unwrap()
+        .split('/')
+        .nth_back(1)
+        .unwrap()
+        .to_owned()
+}
+
+fn write_shared_singbox_config(sandbox: &Sandbox, argo: bool) {
+    let mut config = sandbox.prepare(&[])["config"].clone();
+    config["nodes"]["vless_reality_pqc"]["enabled"] = json!(false);
+    config["nodes"]["vless_xhttp_pqc"]["enabled"] = json!(false);
+    if argo {
+        config["argo"]["enabled"] = json!(true);
+        config["argo"]["tunnel_domain"] = json!("tunnel.example.com");
+        config["argo"]["sub_domain"] = json!("argo.example.com");
+        config["argo"]["ws_inbounds"][0]["engine"] = json!("sing-box");
+    }
+    sandbox.ok(&["config", "write"], Some(&config));
+    sandbox.ok(&["apply"], None);
+}
+
+fn shared_two_token_sandbox() -> Sandbox {
+    let sandbox = Sandbox::new();
+    write_shared_singbox_config(&sandbox, true);
+    sandbox.ok(&["token", "add", "phone"], None);
+    sandbox
+}
+
+fn shared_single_token_sandbox() -> Sandbox {
+    let sandbox = Sandbox::new();
+    write_shared_singbox_config(&sandbox, false);
+    sandbox
 }
 
 #[test]
@@ -304,6 +360,227 @@ fn subscriptions_and_tokens_use_published_auth() {
     );
     sandbox.ok(&["token", "rotate"], None);
     assert_ne!(sandbox.json(&["sub", "--json"]), original);
+}
+
+#[test]
+fn shared_disconnect_all_revokes_one_token_and_rotates_shared_identity() {
+    let sandbox = shared_two_token_sandbox();
+    let default_url =
+        sandbox.json(&["sub", "--json", "--token-name", "default"])["direct"]["universal"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let default_token = subscription_token(&sandbox, "default");
+    let phone_token = subscription_token(&sandbox, "phone");
+    let generation = generation_id(&sandbox);
+    let secrets_before = secrets_json(&sandbox);
+    let auth_before = serve_auth_json(&sandbox);
+    for token in secrets_before["tokens"].as_array().unwrap() {
+        assert!(token.get("node_credentials").is_none());
+    }
+
+    let output = sandbox.ok(
+        &["token", "revoke", "--disconnect-all", "--", "phone"],
+        None,
+    );
+    assert!(output.contains("已吊销 phone"));
+    assert!(output.contains("旧共享节点均已失效"));
+
+    let secrets_after = secrets_json(&sandbox);
+    let auth_after = serve_auth_json(&sandbox);
+    let names: Vec<_> = secrets_after["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|token| token["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["default"]);
+    assert_eq!(secrets_after["tokens"][0], secrets_before["tokens"][0]);
+    for token in secrets_after["tokens"].as_array().unwrap() {
+        assert!(token.get("node_credentials").is_none());
+    }
+
+    assert!(
+        !sandbox
+            .cli(&["sub", "--token-name", "phone"], None)
+            .status
+            .success()
+    );
+    assert_eq!(
+        sandbox.json(&["sub", "--json", "--token-name", "default"])["direct"]["universal"],
+        json!(default_url)
+    );
+    assert!(
+        sandbox
+            .ok(&["sub", "--token-name", "default"], None)
+            .contains(&default_url)
+    );
+
+    let hashes: Vec<_> = auth_after["token_sha256"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hash| hash.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(hashes, vec![token_hash(&default_token)]);
+    assert!(!hashes.contains(&token_hash(&phone_token)));
+    assert!(auth_after.get("scoped_tokens").is_none());
+    assert_eq!(auth_before["token_sha256"].as_array().unwrap().len(), 2);
+
+    assert_ne!(
+        secrets_after["vless_reality_pqc"]["uuid"],
+        secrets_before["vless_reality_pqc"]["uuid"]
+    );
+    assert_ne!(
+        secrets_after["anytls_tcp"]["password"],
+        secrets_before["anytls_tcp"]["password"]
+    );
+    assert_ne!(
+        secrets_after["argo_ws"]["argo-vless"]["uuid"],
+        secrets_before["argo_ws"]["argo-vless"]["uuid"]
+    );
+    assert_ne!(generation_id(&sandbox), generation);
+}
+
+#[test]
+fn shared_legacy_revoke_keeps_shared_identity_and_generation() {
+    let sandbox = shared_two_token_sandbox();
+    let secrets_before = secrets_json(&sandbox);
+    let generation = generation_id(&sandbox);
+    let phone_token = subscription_token(&sandbox, "phone");
+    let result = sandbox.cli(&["token", "revoke", "phone"], None);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("旧节点仍可使用"));
+
+    let secrets_after = secrets_json(&sandbox);
+    assert_eq!(
+        secrets_after["vless_reality_pqc"],
+        secrets_before["vless_reality_pqc"]
+    );
+    assert_eq!(secrets_after["anytls_tcp"], secrets_before["anytls_tcp"]);
+    assert_eq!(secrets_after["argo_ws"], secrets_before["argo_ws"]);
+    assert_eq!(secrets_after["tokens"].as_array().unwrap().len(), 1);
+    assert_eq!(generation_id(&sandbox), generation);
+
+    let hashes: Vec<_> = serve_auth_json(&sandbox)["token_sha256"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hash| hash.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(hashes.len(), 1);
+    assert!(!hashes.contains(&token_hash(&phone_token)));
+}
+
+#[test]
+fn shared_disconnect_all_rejects_last_token_without_rotating() {
+    let sandbox = shared_single_token_sandbox();
+    let secrets = sandbox.file(SECRETS_REL);
+    let auth = sandbox.file(SERVE_AUTH_REL);
+    let generation = generation_id(&sandbox);
+
+    let result = sandbox.cli(
+        &["token", "revoke", "--disconnect-all", "--", "default"],
+        None,
+    );
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("不能吊销最后一个凭据"));
+    assert_eq!(sandbox.file(SECRETS_REL), secrets);
+    assert_eq!(sandbox.file(SERVE_AUTH_REL), auth);
+    assert_eq!(generation_id(&sandbox), generation);
+}
+
+#[test]
+fn isolated_mode_rejects_disconnect_all_without_touching_state() {
+    let sandbox = shared_single_token_sandbox();
+    sandbox.ok(&["token", "isolate", "--yes"], None);
+    assert!(
+        secrets_json(&sandbox)["isolated_subscriptions"]
+            .as_bool()
+            .unwrap()
+    );
+    let secrets = sandbox.file(SECRETS_REL);
+    let auth = sandbox.file(SERVE_AUTH_REL);
+    let generation = generation_id(&sandbox);
+    let journal = sandbox.root().join(DEPLOYMENT_JOURNAL_REL);
+    let revocations = sandbox
+        .root()
+        .join("var/lib/vps-sub-meter/subscription-revocations.json");
+    let revocations_before = fs::read(&revocations).unwrap();
+    assert!(!journal.exists());
+
+    let result = sandbox.cli(
+        &["token", "revoke", "--disconnect-all", "--", "default"],
+        None,
+    );
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("独立节点凭据模式不支持 --disconnect-all")
+    );
+    assert_eq!(sandbox.file(SECRETS_REL), secrets);
+    assert_eq!(sandbox.file(SERVE_AUTH_REL), auth);
+    assert_eq!(generation_id(&sandbox), generation);
+    assert_eq!(fs::read(&revocations).unwrap(), revocations_before);
+    assert!(!journal.exists());
+}
+
+#[test]
+fn shared_disconnect_all_rechecks_state_before_rotating_and_retries_by_name() {
+    let sandbox = shared_two_token_sandbox();
+    let secrets_before = secrets_json(&sandbox);
+    let generation = generation_id(&sandbox);
+    let auth = sandbox.file(SERVE_AUTH_REL);
+    let applied = sandbox.file(APPLIED_CONFIG_REL);
+    let applied_path = sandbox.root().join(APPLIED_CONFIG_REL);
+    let auth_path = sandbox.root().join(SERVE_AUTH_REL);
+
+    fs::remove_file(&applied_path).unwrap();
+    let result = sandbox.cli(
+        &["token", "revoke", "--disconnect-all", "--", "phone"],
+        None,
+    );
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("请先应用节点配置"));
+    assert_eq!(secrets_json(&sandbox), secrets_before);
+    assert_eq!(generation_id(&sandbox), generation);
+    fs::write(&applied_path, &applied).unwrap();
+
+    fs::write(&auth_path, b"not json").unwrap();
+    let result = sandbox.cli(
+        &["token", "revoke", "--disconnect-all", "--", "phone"],
+        None,
+    );
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("serve-auth.json 不可用"));
+    assert_eq!(secrets_json(&sandbox), secrets_before);
+    assert_eq!(generation_id(&sandbox), generation);
+
+    sandbox.write(SERVE_AUTH_REL, r#"{"token_sha256":[],"scoped_tokens":[]}"#);
+    let result = sandbox.cli(
+        &["token", "revoke", "--disconnect-all", "--", "phone"],
+        None,
+    );
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("共享节点凭据模式不一致"));
+    assert_eq!(secrets_json(&sandbox), secrets_before);
+    assert_eq!(generation_id(&sandbox), generation);
+
+    fs::write(&auth_path, &auth).unwrap();
+    sandbox.ok(
+        &["token", "revoke", "--disconnect-all", "--", "phone"],
+        None,
+    );
+    let secrets_after = secrets_json(&sandbox);
+    assert_eq!(secrets_after["tokens"].as_array().unwrap().len(), 1);
+    assert_ne!(
+        secrets_after["vless_reality_pqc"]["uuid"],
+        secrets_before["vless_reality_pqc"]["uuid"]
+    );
+    assert_ne!(generation_id(&sandbox), generation);
 }
 
 #[cfg(unix)]

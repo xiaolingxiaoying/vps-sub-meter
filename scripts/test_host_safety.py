@@ -1049,6 +1049,83 @@ fi
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_ly_menu_tokens_shared_revoke_submenu_flows(self):
+        if run_bash("command -v jq >/dev/null").returncode != 0:
+            self.skipTest("jq is required for menu_tokens test")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ly_lib = root / "ly_lib.sh"
+            ly = (REPO_ROOT / "scripts/ly.sh").read_text(encoding="utf-8")
+            ly_lib.write_text(ly.removesuffix("\nmain\n"), encoding="utf-8", newline="\n")
+            shutil.copyfile(REPO_ROOT / "scripts/core-paths.sh", root / "core-paths.sh")
+            result = run_bash(
+                f"""
+                set +e
+                source '{to_bash_path(ly_lib)}'
+                root='{to_bash_path(root)}'
+                prefix='{to_bash_path(root)}'
+                interactive=false
+                color=false
+                require_initialized() {{ return 0; }}
+                pause_if_interactive() {{ return 0; }}
+                menu_heading() {{ :; }}
+                menu_item() {{ printf 'ITEM:%s:%s\\n' "$1" "$2"; }}
+                confirm() {{ printf 'CONFIRM:%s\\n' "$*"; return 0; }}
+
+                log_file='{to_bash_path(root / "vsm.log")}'
+                run_case() {{
+                  local isolated_flag=$1
+                  shift
+                  local -a answers=("$@")
+                  local step=0
+                  : >"$log_file"
+                  choose() {{
+                    step=$((step + 1))
+                    [[ $step -le ${{#answers[@]}} ]] || return 1
+                    answer=${{answers[$((step - 1))]}}
+                    [[ $answer != 0 ]] || return 1
+                  }}
+                  vsm() {{
+                    printf '%s\\n' "$*" >>"$log_file"
+                    if [[ $1 == token && $2 == list ]]; then
+                      printf '%s\\n' '[{{"name":"phone","masked":"tok***111","default":true,"status":"active"}},{{"name":"laptop","masked":"tok***222","default":false,"status":"active"}},{{"name":"tablet","masked":"tok***333","default":false,"status":"active"}}]'
+                    elif [[ $1 == token && $2 == status ]]; then
+                      printf '{{"isolated":%s,"supported":true,"cores_installed":true,"official_cores_installed":true,"pending_revocations":false}}\\n' "$isolated_flag"
+                    fi
+                  }}
+                  menu_tokens
+                }}
+
+                out_all=$(run_case false 3 1 1 2>&1)
+                grep -Fq 'CONFIRM:确认吊销「phone」并断开全部共享连接？其他有效订阅 2 个。' <<<"$out_all" || exit 11
+                grep -Fq '所有共享用户会掉线' <<<"$out_all" || exit 12
+                grep -Fq '其他用户须刷新原订阅' <<<"$out_all" || exit 13
+                grep -Fq '已手动导入的节点须重新导入' <<<"$out_all" || exit 14
+                grep -Fq 'ITEM:1:吊销并断开全部共享连接' <<<"$out_all" || exit 15
+                grep -Fq 'ITEM:2:仅停用下载链接' <<<"$out_all" || exit 16
+                grep -Fxq 'token revoke --disconnect-all -- phone' "$log_file" || exit 17
+                if grep -Fxq 'token revoke -- phone' "$log_file"; then exit 18; fi
+
+                out_legacy=$(run_case false 3 1 2 2>&1)
+                grep -Fq '已导入的旧节点仍可继续使用' <<<"$out_legacy" || exit 21
+                grep -Fxq 'token revoke -- phone' "$log_file" || exit 22
+                if grep -Fq 'disconnect-all' "$log_file"; then exit 23; fi
+
+                out_cancel=$(run_case false 3 1 0 2>&1)
+                if grep -Fq 'token revoke' "$log_file"; then exit 31; fi
+                if grep -Fq 'CONFIRM:' <<<"$out_cancel"; then exit 32; fi
+
+                out_iso=$(run_case true 3 1 2>&1)
+                grep -Fq 'CONFIRM:确认吊销「phone」，停止下载并断开该订阅的节点连接' <<<"$out_iso" || exit 11
+                if grep -Fq '选择吊销方式' <<<"$out_iso"; then exit 12; fi
+                if grep -Fq '吊销并断开全部共享连接' <<<"$out_iso"; then exit 13; fi
+                if grep -Fq '仅停用下载链接' <<<"$out_iso"; then exit 14; fi
+                grep -Fxq 'token revoke -- phone' "$log_file" || exit 15
+                if grep -Fq 'disconnect-all' "$log_file"; then exit 16; fi
+                """,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_revocable_cores_accepts_prerelease_version_and_rejects_invalid(self):
         if run_bash("command -v jq >/dev/null").returncode != 0:
             self.skipTest("jq is required for revocable-cores test")

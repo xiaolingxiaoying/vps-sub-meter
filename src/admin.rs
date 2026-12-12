@@ -200,7 +200,12 @@ pub enum TokenCmd {
     /// 轮换默认订阅凭据
     Rotate,
     /// 吊销指定名称的订阅凭据
-    Revoke { name: String },
+    Revoke {
+        name: String,
+        /// 同时轮换共享节点凭据并断开所有共享连接（仅共享模式）
+        #[arg(long)]
+        disconnect_all: bool,
+    },
     /// 启用或关闭每订阅独立节点凭据
     Isolate {
         /// 关闭独立节点凭据，切回共享节点凭据与官方内核
@@ -602,12 +607,8 @@ fn token_mutate(root: &Path, command: TokenCmd) -> Result<(), String> {
                 first.token = random_urlsafe(32).map_err(|e| e.to_string())?;
                 first.created_at = chrono::Utc::now().timestamp();
             }
-            TokenCmd::Revoke { name } => {
-                let index = token_index(tokens, &name)?;
-                if tokens.len() == 1 {
-                    return Err("不能吊销最后一个凭据，请使用轮换功能".into());
-                }
-                tokens.remove(index);
+            TokenCmd::Revoke { name, .. } => {
+                apply::remove_shared_token(tokens, &name).map_err(|e| e.to_string())?;
             }
             _ => unreachable!(),
         }
@@ -631,7 +632,10 @@ pub fn sub(root: &Path, args: SubArgs) -> Result<(), String> {
             .is_none_or(|identity| revocations.status(&identity.id).is_none())
     };
     let selected = match args.token_name {
-        Some(name) => &secrets.tokens[token_index(&secrets.tokens, &name)?],
+        Some(name) => {
+            &secrets.tokens
+                [apply::unique_token_index(&secrets.tokens, &name).map_err(|e| e.to_string())?]
+        }
         None => secrets
             .tokens
             .iter()
@@ -807,7 +811,13 @@ pub fn token(root: &Path, command: TokenCmd) -> Result<(), String> {
 
     if secrets.isolated_subscriptions {
         match command {
-            TokenCmd::Revoke { name } => {
+            TokenCmd::Revoke {
+                name,
+                disconnect_all,
+            } => {
+                if disconnect_all {
+                    return Err("独立节点凭据模式不支持 --disconnect-all，请使用普通吊销".into());
+                }
                 revocation::revoke(root, &name)?;
                 println!("已吊销订阅，相关节点凭据和连接已撤销");
             }
@@ -826,21 +836,25 @@ pub fn token(root: &Path, command: TokenCmd) -> Result<(), String> {
         return Ok(());
     }
 
-    token_mutate(root, command)?;
-    println!("订阅凭据已更新");
-    Ok(())
-}
-
-fn token_index(tokens: &[SubscriptionToken], name: &str) -> Result<usize, String> {
-    let mut matches = tokens
-        .iter()
-        .enumerate()
-        .filter(|(_, token)| token.name == name);
-    let (index, _) = matches.next().ok_or("未找到该名称的凭据")?;
-    if matches.next().is_some() {
-        return Err("该名称对应多个凭据，操作已取消".into());
+    match command {
+        TokenCmd::Revoke {
+            name,
+            disconnect_all: true,
+        } => {
+            apply::edit_subscriptions(root, apply::SubscriptionEdit::RevokeShared(name.clone()))
+                .map_err(|e| e.to_string())?;
+            println!("已吊销 {name}，旧共享节点均已失效，其余订阅请刷新");
+        }
+        command => {
+            let link_only = matches!(command, TokenCmd::Revoke { .. });
+            token_mutate(root, command)?;
+            println!("订阅凭据已更新");
+            if link_only {
+                eprintln!("仅停用订阅下载，已导入的旧节点仍可使用");
+            }
+        }
     }
-    Ok(index)
+    Ok(())
 }
 
 #[derive(Serialize)]

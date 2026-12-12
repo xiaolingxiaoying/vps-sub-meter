@@ -119,6 +119,8 @@ IP 模式的 HTTP 订阅仅监听本机，其中包含连接凭据和指纹。�
 
 `vsm token list --json` 只输出脱敏列表。`vsm token add 名称` 新增凭据，`vsm token rotate` 轮换默认凭据，`vsm token revoke 名称` 吊销指定凭据。通过 `ly` 的 `2. 订阅凭据管理 (Token)` 安装签名可吊销内核（`/usr/local/lib/vps-sub-meter/revocable-cores.sh`）并执行 `vsm token isolate --yes` 后，每条订阅使用独立的节点凭据；吊销订阅会同步踢掉该订阅的已建立连接并使已导入节点失效，其他订阅不受影响（可通过 `vsm token status` 查看状态；当前 Argo 入站支持 Xray VLESS WS）。如需退出独立模式，可在 `ly` 菜单或通过 `vsm token isolate --off --yes` 关闭独立节点凭据，系统会轮换共享节点凭据并切回官方内核（`vsm keys rotate --yes` 仅轮换节点密钥并应用，客户端随后需要刷新订阅）。
 
+共享节点凭据模式下，`vsm token revoke 名称` 只停止该订阅下载，已导入的旧节点仍可继续使用。需要让该订阅持有的全部共享节点立即失效时，使用 `vsm token revoke --disconnect-all -- 名称`：命令在同一个带回滚的部署事务内删除该凭据、轮换全部共享节点身份，并重启承载旧身份的 Xray / sing-box。其他订阅保留原链接，但需刷新原订阅才能取得新节点；该操作会影响所有共享用户，无法只断开单个订阅，且共享模式仍禁止删除最后一个凭据。`ly` 的吊销流程会提供“吊销并断开全部共享连接”和“仅停用下载链接”两个选项。独立节点凭据模式下继续使用普通 `vsm token revoke 名称` 精确断连。
+
 `vsm config show` 输出当前配置 JSON，`--defaults` 读取新装模板。`vsm config prepare` 生成并校验候选配置，可用 `--port anytls_tcp=24443` 指定单个节点端口。将 `.config` 字段交给 `vsm config apply` 可直接校验并应用，失败时恢复原配置。`vsm config write` 仅保存，覆盖已有主配置需要显式指定 `--replace`。
 
 ```bash

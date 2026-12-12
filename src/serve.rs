@@ -87,6 +87,8 @@ struct AppState {
     kind: ListenerKind,
     budget: Arc<Mutex<IpBudget>>,
     config_cache: Arc<FileCache<Config>>,
+    #[cfg(test)]
+    shared_auth_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl AppState {
@@ -96,6 +98,8 @@ impl AppState {
             kind,
             budget,
             config_cache: Arc::new(FileCache::new()),
+            #[cfg(test)]
+            shared_auth_hook: None,
         }
     }
 }
@@ -1006,9 +1010,32 @@ fn route_request(
         }
     }
 
+    #[cfg(test)]
+    if let Some(hook) = &state.shared_auth_hook {
+        hook();
+    }
+
     let Ok(Some(gen_meta)) = store::current_generation(&state.root) else {
         return plain_status(StatusCode::SERVICE_UNAVAILABLE, b"Not Ready\n");
     };
+
+    // A shared token may be revoked while this request is between the first
+    // authorization read and the generation read. Before serving anything from
+    // the selected generation, require the same raw token to still authorize as
+    // shared and refuse an isolated generation to shared authorization.
+    if matches!(authorized, store::AuthorizedSubscription::Shared) {
+        let Ok(fresh_auth) = store::read_serve_auth(&state.root) else {
+            return plain_status(StatusCode::SERVICE_UNAVAILABLE, b"Service Unavailable\n");
+        };
+        if gen_meta.isolated_subscriptions
+            || !matches!(
+                fresh_auth.authorize(token),
+                Some(store::AuthorizedSubscription::Shared)
+            )
+        {
+            return plain_status(StatusCode::NOT_FOUND, b"Not Found\n");
+        }
+    }
 
     let is_argo = state.kind == ListenerKind::ArgoLoopback;
     if is_argo
@@ -1636,6 +1663,69 @@ mod tests {
             get("keep", "clash.yaml", &direct).status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[test]
+    fn shared_request_cannot_cross_a_revocation_into_the_new_generation() {
+        for kind in [ListenerKind::DirectHttps, ListenerKind::ArgoLoopback] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut cfg = Config {
+                domain: "sub.example.com".into(),
+                public_ip: "203.0.113.10".into(),
+                ..crate::config::test_defaults()
+            };
+            cfg.argo.enabled = true;
+            cfg.argo.tunnel_domain = "tunnel.example.com".into();
+            cfg.argo.sub_domain = "argo.example.com".into();
+            cfg.save(root).unwrap();
+            let mut secrets = crate::test_secrets::fixture(&cfg);
+            let old = secrets.tokens[0].token.clone();
+            let mut other = secrets.tokens[0].clone();
+            other.name = "other".into();
+            other.token = "other-token".into();
+            secrets.tokens.push(other);
+            secrets.save(root).unwrap();
+            apply::apply_all(root).unwrap();
+
+            let mut state = AppState::new(root.into(), kind, Arc::new(Mutex::new(IpBudget::new())));
+            let get = |state: &AppState, token: &str| {
+                route_request(
+                    &Method::GET,
+                    &format!("/sub/{token}/clash.yaml"),
+                    None,
+                    None,
+                    None,
+                    state,
+                    None,
+                )
+                .status()
+            };
+            assert_eq!(get(&state, &old), StatusCode::OK);
+            let before = store::current_generation(root).unwrap().unwrap();
+            // Force publication exactly between authorization and generation selection.
+            let path = root.to_owned();
+            state.shared_auth_hook = Some(Arc::new(move || {
+                apply::edit_subscriptions(
+                    &path,
+                    apply::SubscriptionEdit::RevokeShared("default".into()),
+                )
+                .unwrap();
+            }));
+            assert_eq!(get(&state, &old), StatusCode::NOT_FOUND);
+            assert_ne!(
+                store::current_generation(root).unwrap().unwrap().id,
+                before.id
+            );
+            state.shared_auth_hook = None;
+            assert_eq!(get(&state, "other-token"), StatusCode::OK);
+
+            let path = root.join(store::SERVE_AUTH_REL);
+            state.shared_auth_hook = Some(Arc::new(move || {
+                std::fs::write(&path, b"invalid").unwrap();
+            }));
+            assert_eq!(get(&state, "other-token"), StatusCode::SERVICE_UNAVAILABLE);
+        }
     }
 
     #[test]

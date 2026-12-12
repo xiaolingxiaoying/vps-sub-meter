@@ -268,9 +268,40 @@ pub enum SubscriptionEdit {
     Disable,
     Add(String),
     RotateLink,
+    RevokeShared(String),
 }
 
 type ScopedBundles = BTreeMap<String, (ClientBundle, Option<ClientBundle>)>;
+
+pub fn unique_token_index(tokens: &[SubscriptionToken], name: &str) -> Result<usize, ApplyError> {
+    let mut matches = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| token.name == name);
+    let (index, _) = matches
+        .next()
+        .ok_or_else(|| ApplyError::System("未找到该名称的凭据".into()))?;
+    if matches.next().is_some() {
+        return Err(ApplyError::System("该名称对应多个凭据，操作已取消".into()));
+    }
+    Ok(index)
+}
+
+/// Remove a shared-mode token, enforcing unique-name matching and keeping at
+/// least one subscription. Shared by the legacy CLI revoke path and the forced
+/// shared revocation deployment so both apply identical rules.
+pub fn remove_shared_token(
+    tokens: &mut Vec<SubscriptionToken>,
+    name: &str,
+) -> Result<SubscriptionToken, ApplyError> {
+    let index = unique_token_index(tokens, name)?;
+    if tokens.len() == 1 {
+        return Err(ApplyError::System(
+            "不能吊销最后一个凭据，请使用轮换功能".into(),
+        ));
+    }
+    Ok(tokens.remove(index))
+}
 
 fn deployment_core_binary(root: &Path, core: Core, isolated: bool) -> Option<PathBuf> {
     if isolated {
@@ -318,6 +349,7 @@ fn edit_scoped_tokens(
             default.created_at = chrono::Utc::now().timestamp();
         }
         Some(SubscriptionEdit::Enable | SubscriptionEdit::Disable) | None => {}
+        Some(SubscriptionEdit::RevokeShared(_)) => {}
     }
     for token in &mut secrets.tokens {
         match &mut token.node_credentials {
@@ -786,6 +818,32 @@ fn apply_with_keys(
     } else {
         previous.clone()
     };
+    let revoke_shared_name = match &subscription_edit {
+        Some(SubscriptionEdit::RevokeShared(name)) => Some(name.clone()),
+        _ => None,
+    };
+    if let Some(name) = &revoke_shared_name {
+        if previous.isolated_subscriptions {
+            return Err(ApplyError::System("独立节点凭据模式不支持共享吊销".into()));
+        }
+        let auth = store::read_serve_auth(root)
+            .map_err(|error| ApplyError::System(format!("serve-auth.json 不可用: {error}")))?;
+        if auth.scoped_tokens.is_some() {
+            return Err(ApplyError::System(
+                "serve-auth.json 与共享节点凭据模式不一致，请重新应用配置".into(),
+            ));
+        }
+        require_shared_subscription_credentials(root, &previous)?;
+        let removed = remove_shared_token(&mut secrets.tokens, name)?;
+        if !store::constant_time_hash_match(&auth.token_sha256, &removed.token)
+            || secrets.tokens.iter().any(|t| t.token == removed.token)
+        {
+            return Err(ApplyError::System(
+                "目标订阅凭据缺失或重复，请核对授权文件后重新应用配置".into(),
+            ));
+        }
+        secrets.rotate_shared_node_credentials(&config)?;
+    }
     let enable_isolation = matches!(&subscription_edit, Some(SubscriptionEdit::Enable));
     let disable_isolation = matches!(&subscription_edit, Some(SubscriptionEdit::Disable));
     if enable_isolation && !secrets.isolated_subscriptions {
@@ -853,7 +911,7 @@ fn apply_with_keys(
     secrets.ensure_populated(&config, xray_bin.as_deref())?;
     if isolated {
         edit_scoped_tokens(&mut secrets, &config, &revocations, subscription_edit)?;
-    } else if subscription_edit.is_some() && !disable_isolation {
+    } else if subscription_edit.is_some() && !disable_isolation && revoke_shared_name.is_none() {
         return Err(ApplyError::System("请先启用独立节点凭据".into()));
     }
 
@@ -1168,6 +1226,14 @@ fn apply_with_keys(
             argo.as_ref(),
             inject_failure,
         )?;
+        if revoke_shared_name.is_some() && manage_services {
+            let (xray_switched, singbox_switched, ..) = result;
+            if (compiled.xray_server.is_some() && !xray_switched)
+                || (compiled.singbox_server.is_some() && !singbox_switched)
+            {
+                return Err(ApplyError::System("共享凭据轮换未完成内核切换".into()));
+            }
+        }
         if manage_services {
             firewall_touched = true;
             if let Some(error) = ops.sync_ufw(&collect_firewall_ports(&config)) {
@@ -1232,7 +1298,12 @@ fn apply_with_keys(
                 }
             });
             let error = match restored {
-                Ok(()) => error,
+                Ok(()) => match &revoke_shared_name {
+                    Some(name) => ApplyError::System(format!(
+                        "{error}；已回滚，旧订阅链接和旧节点可能仍然有效，请核对后使用“{name}”重试同一吊销"
+                    )),
+                    None => error,
+                },
                 Err(recovery) => ApplyError::System(format!(
                     "{error}；部署恢复失败: {recovery}（可重试 vsm recover）"
                 )),
@@ -2248,6 +2319,54 @@ mod tests {
         assert!(!repeated.serve_restarted);
         assert!(!repeated.generation_changed);
         assert_eq!(repeated.generation_id, first.generation_id);
+    }
+
+    #[test]
+    fn shared_revocation_rolls_back_both_cores_and_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cfg = Config {
+            domain: "sub.example.com".into(),
+            public_ip: "203.0.113.10".into(),
+            ..crate::config::test_defaults()
+        };
+        cfg.save(root).unwrap();
+        let mut secrets = crate::test_secrets::fixture(&cfg);
+        let mut phone = secrets.tokens[0].clone();
+        phone.name = "phone".into();
+        phone.token = random_urlsafe(32).unwrap();
+        secrets.tokens.push(phone);
+        secrets.save(root).unwrap();
+        let ops = FakeHostOps::new();
+        apply_with_ops(root, None, None, &ops, None).unwrap();
+        let snapshot = || {
+            [
+                crate::secrets::SECRETS_REL,
+                SERVE_AUTH_REL,
+                CURRENT_REL,
+                XRAY_CONFIG_REL,
+                SINGBOX_CONFIG_REL,
+            ]
+            .map(|path| fs::read(root.join(path)).unwrap())
+        };
+        let before = snapshot();
+        let revoke = |failure| {
+            apply_with_keys(
+                root,
+                DeploymentInput {
+                    subscription_edit: Some(SubscriptionEdit::RevokeShared("phone".into())),
+                    ..Default::default()
+                },
+                &ops,
+                failure,
+            )
+        };
+        assert!(revoke(Some(FailureStage::DuringGenerationPublish)).is_err());
+        assert_eq!(snapshot(), before);
+        assert!(!root.join(store::DEPLOYMENT_JOURNAL_REL).exists());
+        let result = revoke(None).unwrap();
+        assert!(result.xray_restarted && result.singbox_restarted);
+        assert!(!result.serve_restarted);
     }
 
     #[test]

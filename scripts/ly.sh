@@ -1641,7 +1641,7 @@ menu_tokens() {
     if [[ $isolated == true ]]; then
       printf '%s\n' '  独立节点凭据已启用。吊销会断开该订阅的节点连接。'
     else
-      printf '%s\n' "  当前共用节点凭据。吊销仅停止订阅下载。（支持断连的代理内核 Xray + sing-box: $([[ $installed == true ]] && printf '已安装' || printf '未安装')）"
+      printf '%s\n' "  当前共用节点凭据。可仅停用下载链接，也可换钥并断开全部共享连接。（支持精确断连的代理内核 Xray + sing-box: $([[ $installed == true ]] && printf '已安装' || printf '未安装')）"
     fi
     if [[ $pending == true ]]; then
       printf '  %s\n' "$(paint 33 '注意：存在待完成断连的订阅，请通过「3. 吊销指定凭据」重试以完成断连。')"
@@ -1684,11 +1684,34 @@ menu_tokens() {
         pause_if_interactive
         ;;
       3)
-        local allow_last=0 action='停止下载'
-        if [[ $isolated == true ]]; then allow_last=1; action='停止下载并断开该订阅的节点连接'; fi
-        if pick_token_name '选择要吊销的凭据' "$allow_last" revoke; then
-          confirm "确认吊销「${picked_token_name}」，${action}" 2 || continue
-          vsm token revoke -- "$picked_token_name" || rc=$?
+        if [[ $isolated == true ]]; then
+          if pick_token_name '选择要吊销的凭据' 1 revoke; then
+            confirm "确认吊销「${picked_token_name}」，停止下载并断开该订阅的节点连接" 2 || continue
+            vsm token revoke -- "$picked_token_name" || rc=$?
+            pause_if_interactive
+          fi
+        elif pick_token_name '选择要吊销的凭据' 0 revoke; then
+          local other_valid
+          other_valid=$(jq --arg name "$picked_token_name" '[.[] | select((.status // "active") == "active" and .name != $name)] | length' <<<"$list") || {
+            printf '无法读取订阅凭据列表。\n' >&2
+            pause_if_interactive
+            continue
+          }
+          menu_section '选择吊销方式'
+          menu_item 1 '吊销并断开全部共享连接'
+          menu_item 2 '仅停用下载链接'
+          menu_item 0 '返回'
+          choose 2 '选择吊销方式' 0 || continue
+          case $answer in
+            1)
+              confirm "确认吊销「${picked_token_name}」并断开全部共享连接？其他有效订阅 ${other_valid} 个。所有共享用户会掉线，其他用户须刷新原订阅，已手动导入的节点须重新导入" 2 || continue
+              vsm token revoke --disconnect-all -- "$picked_token_name" || rc=$?
+              ;;
+            2)
+              confirm "确认吊销「${picked_token_name}」，仅停用下载链接；已导入的旧节点仍可继续使用" 2 || continue
+              vsm token revoke -- "$picked_token_name" || rc=$?
+              ;;
+          esac
           pause_if_interactive
         fi
         ;;
